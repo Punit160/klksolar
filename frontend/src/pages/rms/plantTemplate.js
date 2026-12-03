@@ -28,7 +28,7 @@ export const PLANT_COLUMNS = [
   { name: "completion_date", required: "No", description: "Installation completion date, YYYY-MM-DD." },
   { name: "dtu_serial", required: "Yes", description: "DTU serial number. The plant API returns DTU_SN_EMPTY when this is blank, and creates the plant only when the DTU is online." },
   { name: "inverter_serial", required: "No", description: "Microinverter serial number." },
-  { name: "module_serial", required: "No", description: "PV module serial number." },
+  { name: "module_serial", required: "No", description: "One PV module serial, or several serials separated by commas. For a long list, add one row per module on the Modules sheet." },
 ];
 
 const EXAMPLE = {
@@ -73,10 +73,34 @@ function workbook() {
   ]);
   guide["!cols"] = [{ wch: 24 }, { wch: 12 }, { wch: 78 }];
 
+  const modules = XLSX.utils.aoa_to_sheet([
+    ["consumer_id", "module_serial"],
+    [EXAMPLE.consumer_id, "MOD-900001-A"],
+    [EXAMPLE.consumer_id, "MOD-900001-B"],
+  ]);
+  modules["!cols"] = [{ wch: 24 }, { wch: 24 }];
+
   const book = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(book, plants, "Plants");
+  XLSX.utils.book_append_sheet(book, modules, "Modules");
   XLSX.utils.book_append_sheet(book, guide, "Column guide");
   return book;
+}
+
+function splitSerials(value) {
+  return String(value ?? "").split(/[,;\n\r|]+/).map((item) => item.trim()).filter(Boolean);
+}
+
+function uniqueSerials(values) {
+  const seen = new Set();
+  const serials = [];
+  for (const value of values) {
+    const key = value.toUpperCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    serials.push(value);
+  }
+  return serials;
 }
 
 export function downloadPlantTemplate() {
@@ -87,7 +111,40 @@ export async function excelToCsv(file) {
   const book = XLSX.read(await file.arrayBuffer(), { type: "array" });
   const name = book.SheetNames.find((sheet) => sheet.toLowerCase() === "plants") || book.SheetNames[0];
   if (!name) throw new Error("The workbook has no sheets.");
-  const csv = XLSX.utils.sheet_to_csv(book.Sheets[name]).trim();
-  if (!csv) throw new Error("The Plants sheet is empty.");
-  return csv;
+  const plants = XLSX.utils.sheet_to_json(book.Sheets[name], { defval: "", raw: false });
+  if (!plants.length) throw new Error("The Plants sheet is empty.");
+
+  const moduleName = book.SheetNames.find((sheet) => sheet.toLowerCase() === "modules");
+  const moduleRows = moduleName ? XLSX.utils.sheet_to_json(book.Sheets[moduleName], { defval: "", raw: false }) : [];
+  const extras = new Map();
+  for (const row of moduleRows) {
+    const consumerId = String(row.consumer_id || "").trim();
+    const serials = splitSerials(row.module_serial || row.serial_number);
+    if (!consumerId || !serials.length) continue;
+    extras.set(consumerId, uniqueSerials([...(extras.get(consumerId) || []), ...serials]));
+  }
+
+  const merged = [];
+  const indexByConsumer = new Map();
+  for (const row of plants) {
+    const consumerId = String(row.consumer_id || "").trim();
+    const serials = uniqueSerials([...splitSerials(row.module_serial), ...(extras.get(consumerId) || [])]);
+    if (consumerId && indexByConsumer.has(consumerId)) {
+      const previous = merged[indexByConsumer.get(consumerId)];
+      previous.module_serial = uniqueSerials([...splitSerials(previous.module_serial), ...serials]).join(", ");
+      continue;
+    }
+    row.module_serial = serials.join(", ");
+    if (consumerId) indexByConsumer.set(consumerId, merged.length);
+    merged.push(row);
+  }
+
+  const missing = [...extras.keys()].filter((consumerId) => !indexByConsumer.has(consumerId));
+  if (missing.length) {
+    throw new Error(`The Modules sheet has consumer ids that are not on the Plants sheet: ${missing.slice(0, 5).join(", ")}.`);
+  }
+
+  const headers = PLANT_COLUMNS.map((column) => column.name);
+  const sheet = XLSX.utils.json_to_sheet(merged, { header: headers });
+  return XLSX.utils.sheet_to_csv(sheet).trim();
 }

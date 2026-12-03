@@ -53,7 +53,7 @@ function ImportPlants() {
 
   return (
     <Layout title="Import plants" content="container">
-      <PageHead title="Import plants" lead="Download the Excel template, fill the Plants sheet, then upload that file. A new consumer is created. An existing consumer id is updated." trail={[{ label: "Plants", to: "/plants" }, { label: "Import" }]}>
+      <PageHead title="Import plants" lead="Download the Excel template and fill the Plants sheet. When a plant has more than one module, add one row per module on the Modules sheet, or separate the serials with commas in module_serial. A new consumer is created. An existing consumer id is updated." trail={[{ label: "Plants", to: "/plants" }, { label: "Import" }]}>
         <Button variant="outline-primary" onClick={downloadPlantTemplate}>Excel template</Button>
       </PageHead>
       <Block>

@@ -160,6 +160,19 @@ function coordinate(value) {
   return Number.isFinite(number) ? number : NaN;
 }
 
+function serialList(value) {
+  const seen = new Set();
+  const serials = [];
+  for (const part of String(value ?? "").split(/[,;\n\r|]+/)) {
+    const serial = part.trim();
+    const key = serial.toUpperCase();
+    if (!serial || seen.has(key)) continue;
+    seen.add(key);
+    serials.push(serial);
+  }
+  return serials;
+}
+
 function plantFromRecord(record, sid) {
   const source = record.consumer ? record : null;
   const latitude = coordinate(source ? source.consumer.latitude : (record.latitude ?? record.lat));
@@ -196,9 +209,16 @@ function plantFromRecord(record, sid) {
   };
   let materials = source ? record.materials || [] : [];
   if (!source) {
-    if (record.dtu_serial) materials.push({ material_name: "DTU Unit", material_type: "dtu", serial_number: record.dtu_serial, quantity: 1 });
-    if (record.inverter_serial) materials.push({ material_name: "Microinverter", material_type: "microinverter", serial_number: record.inverter_serial, quantity: 1 });
-    if (record.module_serial) materials.push({ material_name: "PV Module", material_type: "pv_module", serial_number: record.module_serial, quantity: Number(record.panel_count || 1) });
+    const modules = serialList(record.module_serial);
+    const inverters = serialList(record.inverter_serial);
+    if (record.dtu_serial) materials.push({ material_name: "DTU Unit", material_type: "dtu", serial_number: String(record.dtu_serial).trim(), quantity: 1 });
+    for (const serial of inverters) materials.push({ material_name: "Microinverter", material_type: "microinverter", serial_number: serial, quantity: 1 });
+    if (modules.length === 1) {
+      materials.push({ material_name: "PV Module", material_type: "pv_module", serial_number: modules[0], quantity: Number(record.panel_count || 1) });
+    } else {
+      for (const serial of modules) materials.push({ material_name: "PV Module", material_type: "pv_module", serial_number: serial, quantity: 1 });
+    }
+    if (!(Number(installation.panel_count) > 0) && modules.length) installation.panel_count = modules.length;
   }
   const dtuMaterial = materials.find((item) => item.material_type === "dtu");
   const inverters = materials.filter((item) => item.material_type === "microinverter").map((item) => ({
