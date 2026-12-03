@@ -300,9 +300,7 @@ app.patch("/api/users/:id", auth, allow("users"), (req, res) => {
 });
 
 function visiblePlants(db) {
-  const live = integrationLive(ensureIntegration(db));
-  if (!live) return db.plants;
-  return db.plants.filter((plant) => plant.hoymiles);
+  return db.plants;
 }
 
 function upsertCloudPlant(db, row) {
