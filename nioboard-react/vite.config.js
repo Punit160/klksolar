@@ -1,0 +1,21 @@
+import { defineConfig } from 'vite'
+import react from '@vitejs/plugin-react'
+// https://vite.dev/config/
+export default defineConfig({
+  base: '/react/',
+  plugins: [react()],
+  css: {
+    devSourcemap: true
+  },
+  resolve: {
+    alias: {
+      '@': '/src',
+    },
+  },
+  build: {
+    commonjsOptions: {
+      transformMixedEsModules: true
+    },
+    chunkSizeWarningLimit: 4000, // set your desired limit in KB
+  },
+})

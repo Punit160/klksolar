@@ -1,0 +1,49 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id           String    @id
+  name         String
+  email        String    @unique
+  passwordHash String
+  role         String
+  active       Boolean   @default(true)
+  sessions     Session[]
+}
+
+model Session {
+  token  String @id
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model Plant {
+  sid        String @id
+  consumerId String @unique
+  document   Json
+}
+
+model ApiLog {
+  id       String @id
+  document Json
+}
+
+model ManualGeneration {
+  consumerId String
+  date       String
+  document   Json
+
+  @@id([consumerId, date])
+}
+
+model AppState {
+  id          String @id
+  integration Json
+  syncState   Json
+}
