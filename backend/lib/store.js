@@ -5,9 +5,30 @@ import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const jsonFile = join(root, "data/db.json");
-const databaseFile = join(root, "data/klk.db");
 
-process.env.DATABASE_URL ||= `file:${databaseFile}`;
+function loadEnvFile() {
+  const envFile = join(root, ".env");
+  if (!existsSync(envFile)) return;
+  for (const line of readFileSync(envFile, "utf8").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const key = trimmed.slice(0, eq).trim();
+    if (process.env[key] !== undefined) continue;
+    let value = trimmed.slice(eq + 1).trim();
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+      value = value.slice(1, -1);
+    }
+    process.env[key] = value;
+  }
+}
+
+loadEnvFile();
+if (!process.env.DATABASE_URL?.startsWith("mysql://")) {
+  console.error("Set DATABASE_URL to a MySQL connection string in backend/.env");
+  process.exit(1);
+}
 
 const { PrismaClient } = await import("@prisma/client");
 const prisma = new PrismaClient();
@@ -162,10 +183,8 @@ async function ensureSchema() {
 }
 
 async function hydrate() {
-  mkdirSync(dirname(databaseFile), { recursive: true });
+  mkdirSync(dirname(jsonFile), { recursive: true });
   await ensureSchema();
-  await prisma.$queryRawUnsafe("PRAGMA journal_mode=WAL;");
-  await prisma.$queryRawUnsafe("PRAGMA busy_timeout=5000;");
   const users = await prisma.user.count();
   if (users === 0) {
     memory = readJsonFile() || emptyDb();
