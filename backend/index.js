@@ -13,7 +13,7 @@ import {
   rememberDevices,
   validateStation,
 } from "./lib/sunray.js";
-import { addLog, buildReport, eachDate, ensureOps, isMapped, serialProblem, storeReading } from "./lib/records.js";
+import { addLog, buildReport, eachDate, ensureOps, serialProblem, storeReading } from "./lib/records.js";
 import { SLOT_TIMES, enteredKwh, manualEntries, manualFor, maskedPlant, presentReading } from "./lib/manual.js";
 
 const ROLES = {
@@ -717,17 +717,6 @@ function matchPlant(plants, consumerId) {
   }) || null;
 }
 
-function stationAlreadyHas(station, part) {
-  const name = String(station || "").trim().toLowerCase();
-  const extra = String(part || "").trim().toLowerCase();
-  return Boolean(extra) && name.includes(extra);
-}
-
-function usableCoordinate(value) {
-  const number = Number(value);
-  return Number.isFinite(number) && Math.abs(number) > 0.01;
-}
-
 app.post("/api/plants/import", auth, allow("import"), async (req, res) => {
   let records = [];
   if (Array.isArray(req.body)) records = req.body;
@@ -739,8 +728,9 @@ app.post("/api/plants/import", auth, allow("import"), async (req, res) => {
   }
 
   const errors = [];
+  const skipped = [];
+  const seen = new Set();
   let created = 0;
-  let updated = 0;
   let highest = req.db.plants.reduce((max, item) => Math.max(max, Number(item.sid) || 0), 100);
 
   for (let index = 0; index < records.length; index += 1) {
@@ -750,30 +740,18 @@ app.post("/api/plants/import", auth, allow("import"), async (req, res) => {
       errors.push({ row: index + 1, message: "consumer_id is missing." });
       continue;
     }
-    const existing = matchPlant(req.db.plants, consumerId);
-    const incoming = plantFromRecord(record, existing?.sid || String(highest + 1));
-    const draft = existing
-      ? { ...existing, ...incoming, sid: existing.sid, hoymiles: existing.hoymiles, gid: existing.gid, generation: existing.generation, deviceStatus: existing.deviceStatus, lastSyncAt: existing.lastSyncAt, devicesFetchedAt: existing.devicesFetchedAt }
-      : incoming;
-    if (existing) {
-      draft.baseSummary = existing.baseSummary;
-      draft.deviceMode = existing.deviceMode || draft.deviceMode;
-      draft.dtu = existing.dtu || draft.dtu;
-      draft.inverters = existing.inverters?.length ? existing.inverters : draft.inverters;
-      draft.registration = existing.registration;
-      if (!draft.materials.length) draft.materials = existing.materials;
-      draft.consumer = {
-        ...existing.consumer,
-        ...incoming.consumer,
-        consumer_id: existing.hoymiles ? existing.consumer.consumer_id : incoming.consumer.consumer_id,
-        first_name: existing.hoymiles && existing.consumer.first_name ? existing.consumer.first_name : incoming.consumer.first_name,
-        last_name: stationAlreadyHas(existing.hoymiles ? existing.consumer.first_name : incoming.consumer.first_name, incoming.consumer.last_name) ? "" : incoming.consumer.last_name,
-      };
-      if (!usableCoordinate(incoming.consumer.latitude) || !usableCoordinate(incoming.consumer.longitude)) {
-        draft.consumer.latitude = existing.consumer.latitude;
-        draft.consumer.longitude = existing.consumer.longitude;
-      }
+    const key = String(consumerId).trim().toLowerCase();
+    if (seen.has(key)) {
+      skipped.push({ row: index + 1, message: "This plant is already in this file." });
+      continue;
     }
+    seen.add(key);
+    const existing = matchPlant(req.db.plants, consumerId);
+    if (existing) {
+      skipped.push({ row: index + 1, message: "This plant is already uploaded." });
+      continue;
+    }
+    const draft = plantFromRecord(record, String(highest + 1));
     const problem = validateStation(draft);
     if (problem) {
       errors.push({ row: index + 1, message: problem });
@@ -781,10 +759,10 @@ app.post("/api/plants/import", auth, allow("import"), async (req, res) => {
     }
     try {
       const outcome = await postStation(req.db, draft);
-      if (!outcome.posted && !existing) {
+      if (!outcome.posted) {
         draft.registration = {
           status: "stored",
-          message: "Stored in KLK Solar. Turn on the API connection to post this plant.",
+          message: "Stored from the Excel file.",
           error_code: "",
         };
       }
@@ -792,20 +770,14 @@ app.post("/api/plants/import", auth, allow("import"), async (req, res) => {
       errors.push({ row: index + 1, message: err.message });
       continue;
     }
-    if (existing) {
-      const at = req.db.plants.indexOf(existing);
-      req.db.plants[at] = draft;
-      updated += 1;
-    } else {
-      highest += 1;
-      draft.sid = draft.sid || String(highest);
-      req.db.plants.unshift(draft);
-      created += 1;
-    }
+    highest += 1;
+    draft.sid = draft.sid || String(highest);
+    req.db.plants.unshift(draft);
+    created += 1;
   }
 
-  saveDb(req.db);
-  res.json({ created, updated, errors, plants: req.db.plants, posted: integrationLive(ensureIntegration(req.db)) });
+  if (created) saveDb(req.db);
+  res.json({ created, skipped: skipped.length, errors, skippedRows: skipped.slice(0, 50), posted: integrationLive(ensureIntegration(req.db)) });
 });
 
 function todayIST() {
@@ -892,7 +864,7 @@ app.get("/api/sync", auth, (req, res) => {
     plants: req.db.plants.map((plant) => ({
       consumerId: plant.consumer.consumer_id,
       name: [plant.consumer.first_name, plant.consumer.last_name].filter(Boolean).join(" "),
-      mapped: isMapped(plant),
+      connected: Boolean(plant.hoymiles),
       sid: plant.sid || "",
       lastSyncAt: plant.lastSyncAt || null,
       dtu: plant.dtu?.status || "",

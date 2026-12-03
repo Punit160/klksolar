@@ -53,7 +53,7 @@ function ImportPlants() {
 
   return (
     <Layout title="Import plants" content="container">
-      <PageHead title="Import plants" lead="Download the Excel template and fill the Plants sheet. When a plant has more than one module, add one row per module on the Modules sheet, or separate the serials with commas in module_serial. A new consumer is created. An existing consumer id is updated." trail={[{ label: "Plants", to: "/plants" }, { label: "Import" }]}>
+      <PageHead title="Import plants" lead="Download the Excel template and fill the Plants sheet. When a plant has more than one module, add one row per module on the Modules sheet, or separate the serials with commas in module_serial. A consumer id that is already uploaded is skipped." trail={[{ label: "Plants", to: "/plants" }, { label: "Import" }]}>
         <Button variant="outline-primary" onClick={downloadPlantTemplate}>Excel template</Button>
       </PageHead>
       <Block>
@@ -61,17 +61,16 @@ function ImportPlants() {
           <Col xl="8">
             <Card>
               <Card.Body>
-                <h3 className="rms-chart-title">Bring plants in through the API</h3>
-                <p className="rms-chart-sub mb-3">CSV or JSON is posted to the backend. A new consumer is created. An existing consumer id is updated.</p>
+                <h3 className="rms-chart-title">Upload the plant file</h3>
+                <p className="rms-chart-sub mb-3">A new consumer is created. A consumer id that is already uploaded is left unchanged.</p>
                 {error && <Alert variant="danger">{error}</Alert>}
                 {result && (
                   <Alert variant={result.errors?.length ? "warning" : "success"}>
-                    Created {result.created}, updated {result.updated}
-                    {result.posted ? ". Each saved row was posted to the plant API." : ". The API connection is off, so saved rows stay in KLK Solar until it is turned on."}
-                    {result.errors?.length ? ` ${result.errors.length} row${result.errors.length === 1 ? "" : "s"} skipped.` : "."}
+                    Created {result.created || 0}. {result.skipped || 0} already uploaded, so those rows were left unchanged.
+                    {result.errors?.length ? ` ${result.errors.length} row${result.errors.length === 1 ? "" : "s"} could not be saved.` : ""}
                     {result.errors?.length > 0 && (
                       <ul className="mb-0 mt-2">
-                        {result.errors.map((item) => <li key={`${item.row}-${item.message}`}>Row {item.row}: {item.message}</li>)}
+                        {result.errors.slice(0, 20).map((item) => <li key={`${item.row}-${item.message}`}>Row {item.row}: {item.message}</li>)}
                       </ul>
                     )}
                   </Alert>

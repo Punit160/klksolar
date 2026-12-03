@@ -141,6 +141,7 @@ function Plants() {
                     <th className="rms-num">Today kWh</th>
                     <th className="rms-num">CUF</th>
                     <th>Working</th>
+                    <th>Connection</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -168,12 +169,13 @@ function Plants() {
                         <td className="rms-num">{formatNumber(summary.total_energy_kwh, 2)}<EnteredNote summary={summary} /></td>
                         <td className="rms-num">{summary.sunshine_hours > 0 ? `${formatNumber(summary.cuf, 1)}%` : "—"}</td>
                         <td><WorkingBadge state={workingState(plant, reportDate, summary)} /></td>
+                        <td>{plant.hoymiles ? <span className="rms-chip">Connected</span> : <span className="rms-pill rms-pill-none">Not connected</span>}</td>
                       </tr>
                     );
                   })}
                   {rows.length === 0 && (
                     <tr>
-                      <td colSpan={9} className="text-light">{plantsReady ? "No plants match these filters." : "Loading plants."}</td>
+                      <td colSpan={10} className="text-light">{plantsReady ? "No plants match these filters." : "Loading plants."}</td>
                     </tr>
                   )}
                 </tbody>

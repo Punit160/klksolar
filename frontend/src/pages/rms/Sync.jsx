@@ -6,7 +6,7 @@ import Block from "../../components/Block/Block";
 import { api } from "../../data/api";
 import { useAuth } from "../../data/AuthContext";
 import { formatWhen } from "../../data/rmsData";
-import { PageHead } from "./bits";
+import { PageHead, TablePager, usePaged } from "./bits";
 
 function Sync() {
   const { can } = useAuth();
@@ -26,6 +26,8 @@ function Sync() {
   useEffect(() => {
     load().catch((err) => setError(err.message));
   }, []);
+
+  const pager = usePaged(plants);
 
   const save = async (event) => {
     event.preventDefault();
@@ -100,12 +102,12 @@ function Sync() {
                       <tr>
                         <th>Consumer</th>
                         <th>Plant id</th>
-                        <th>Mapped</th>
+                        <th>Connection</th>
                         <th>Last sync</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {plants.map((plant) => (
+                      {pager.rows.map((plant) => (
                         <tr key={plant.consumerId}>
                           <td>
                             <div className="rms-who">
@@ -114,13 +116,19 @@ function Sync() {
                             </div>
                           </td>
                           <td className="rms-mono">{plant.sid || "—"}</td>
-                          <td>{plant.mapped ? "Registered" : "Not registered"}</td>
+                          <td>{plant.connected ? <span className="rms-chip">Connected</span> : <span className="rms-pill rms-pill-none">Not connected</span>}</td>
                           <td>{formatWhen(plant.lastSyncAt)}</td>
                         </tr>
                       ))}
+                      {plants.length === 0 && (
+                        <tr>
+                          <td colSpan={4} className="text-light">No plants yet.</td>
+                        </tr>
+                      )}
                     </tbody>
                   </Table>
                 </div>
+                <TablePager pager={pager} />
               </Card.Body>
             </Card>
           </Col>

@@ -135,7 +135,9 @@ export function RmsProvider({ children }) {
 
     const importPlants = async (payload) => {
       const data = await api("/api/plants/import", { method: "POST", body: payload });
-      setPlants(data.plants || []);
+      const fresh = await api("/api/plants");
+      setPlants(fresh.plants || []);
+      setLive(Boolean(fresh.live));
       loadFleet(reportDateRef.current).catch(() => {});
       return data;
     };
