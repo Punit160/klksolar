@@ -718,6 +718,15 @@ const MONTH_GAPS = [
   ["meterSerialNo", "Meter serial", (row) => !filled(row.meterSerialNo)],
 ];
 
+function delivery(plant, kind, month) {
+  const record = kind === "meter" ? plant.nbpdcl?.meter : plant.nbpdcl?.months?.[month];
+  return {
+    sent: Boolean(record?.ok),
+    sendMessage: record?.message || "",
+    sendAt: record?.at || "",
+  };
+}
+
 function portalRow(row, checks) {
   const missing = checks.filter((item) => item[2](row)).map((item) => item[1]);
   return { ...row, included: Boolean(filled(row.uscno)), missing };
@@ -729,6 +738,9 @@ function pushBody(row) {
   delete body.included;
   delete body.missing;
   delete body.readingDays;
+  delete body.sent;
+  delete body.sendMessage;
+  delete body.sendAt;
   return body;
 }
 
@@ -750,6 +762,7 @@ function meterRows(plants) {
       discom: filled(consumer.distribution) || "NBPDCL",
       capacityKw: Number(plant.installation?.system_capacity_kw) || 0,
       meterSerialNo: meterSerial(plant),
+      ...delivery(plant, "meter"),
     }, METER_GAPS);
   });
 }
@@ -782,12 +795,14 @@ function monthlyRows(db, plants, month) {
       readingDays: reading.days,
       capacityKw: Number(plant.installation?.system_capacity_kw) || 0,
       meterSerialNo: meterSerial(plant),
+      ...delivery(plant, "monthly", month),
     }, MONTH_GAPS);
   });
 }
 
 function previewPack(kind, rows, extra = {}) {
   const included = rows.filter((row) => row.included);
+  const pending = included.filter((row) => !row.sent);
   const missingCounts = {};
   for (const row of rows) {
     for (const label of row.missing) missingCounts[label] = (missingCounts[label] || 0) + 1;
@@ -797,6 +812,8 @@ function previewPack(kind, rows, extra = {}) {
     kind,
     total: rows.length,
     included: included.length,
+    pending: pending.length,
+    alreadySent: included.filter((row) => row.sent).length,
     ready: included.filter((row) => row.missing.length === 0).length,
     incomplete: included.filter((row) => row.missing.length > 0).length,
     excluded: rows.length - included.length,
@@ -810,15 +827,38 @@ function previewPack(kind, rows, extra = {}) {
 
 function selectPushRows(rows, consumerId) {
   const id = String(consumerId || "").trim();
-  const included = rows.filter((row) => row.included);
-  if (!id) return { rows: included.map(pushBody) };
+  if (!id) {
+    const pending = rows.filter((row) => row.included && !row.sent);
+    const alreadySent = rows.some((row) => row.included && row.sent);
+    return { rows: pending.map(pushBody), alreadySent: alreadySent && pending.length === 0 };
+  }
   const match = rows.find((row) => row.consumerId === id || String(row.uscno) === id);
   if (!match) return { error: "Plant not found.", status: 404 };
   if (!match.included) return { error: "This plant has no USC number, so it cannot be sent.", status: 400 };
   return { rows: [pushBody(match)], label: match.uscno || match.consumerId };
 }
 
-function rememberNbpdcl(db, action, result) {
+function recordPush(db, kind, month, result) {
+  const byId = new Map(db.plants.map((plant) => [plant.consumer?.consumer_id, plant]));
+  const at = new Date().toISOString();
+  for (const batch of result.batches || []) {
+    const message = batch.ok ? (batch.body || "Accepted.") : (batch.body || result.message || "NBPDCL rejected the send.");
+    for (const id of batch.consumerIds || []) {
+      const plant = byId.get(id);
+      if (!plant) continue;
+      plant.nbpdcl = plant.nbpdcl || {};
+      const entry = { ok: Boolean(batch.ok), at, message, status: batch.status || 0 };
+      if (kind === "meter") plant.nbpdcl.meter = entry;
+      else {
+        plant.nbpdcl.months = plant.nbpdcl.months || {};
+        plant.nbpdcl.months[month] = entry;
+      }
+    }
+  }
+}
+
+function rememberNbpdcl(db, action, result, record) {
+  if (record) recordPush(db, record.kind, record.month, result);
   nbpdclLast = {
     action,
     ok: result.ok,
@@ -901,12 +941,12 @@ app.post("/api/nbpdcl/gen-meter", auth, allow("integration"), async (req, res) =
     }
     const rows = picked.rows;
     if (!rows.length) {
-      res.status(400).json({ message: "No plants with a USC number are ready to send." });
+      res.status(400).json({ message: picked.alreadySent ? "These plants were already sent. Choose one plant to send it again." : "No plants with a USC number are ready to send." });
       return;
     }
     const result = await nbpdclSend(config.meterUrl, rows);
     if (picked.label) result.message = result.ok ? `Sent USC ${picked.label}.` : result.message;
-    const last = rememberNbpdcl(req.db, picked.label ? `Generation meter stock ${picked.label}` : "Generation meter stock", result);
+    const last = rememberNbpdcl(req.db, picked.label ? `Generation meter stock ${picked.label}` : "Generation meter stock", result, { kind: "meter" });
     res.status(result.ok ? 200 : 502).json({ ...result, last });
   } catch (err) {
     const last = rememberNbpdcl(req.db, "Generation meter stock", { ok: false, message: err.message });
@@ -929,14 +969,14 @@ app.post("/api/nbpdcl/monthly", auth, allow("integration"), async (req, res) => 
     }
     const rows = picked.rows;
     if (!rows.length) {
-      res.status(400).json({ message: "No plants with a USC number are ready to send." });
+      res.status(400).json({ message: picked.alreadySent ? `Generation for ${month} was already sent. Choose one plant to send it again.` : "No plants with a USC number are ready to send." });
       return;
     }
     const result = await nbpdclSend(config.monthlyUrl, rows);
     result.message = result.ok
       ? (picked.label ? `Sent ${month} for USC ${picked.label}.` : `Sent ${month} for ${result.sent} plants.`)
       : result.message;
-    const last = rememberNbpdcl(req.db, picked.label ? `Monthly generation ${picked.label}` : "Monthly generation", result);
+    const last = rememberNbpdcl(req.db, picked.label ? `Monthly generation ${picked.label}` : "Monthly generation", result, { kind: "monthly", month });
     res.status(result.ok ? 200 : 502).json({ ...result, last });
   } catch (err) {
     const last = rememberNbpdcl(req.db, "Monthly generation", { ok: false, message: err.message });
@@ -1531,11 +1571,20 @@ async function runScheduledNbpdcl() {
   try {
     if (!nbpdclConfig().ready) throw new Error("NBPDCL sign-in is not set on the server.");
     const latest = loadDb();
-    const rows = monthlyRows(latest, latest.plants, month).filter((row) => row.included).map(pushBody);
-    if (!rows.length) throw new Error("No plants with a USC number are ready to send.");
-    const result = await nbpdclSend(nbpdclConfig().monthlyUrl, rows);
+    const picked = selectPushRows(monthlyRows(latest, latest.plants, month));
+    if (!picked.rows.length) {
+      withLatestDb((current) => {
+        current.sync.nbpdcl.lastRunAt = new Date().toISOString();
+        current.sync.nbpdcl.lastMessage = picked.alreadySent ? `Generation for ${month} was already sent.` : "No plants with a USC number are ready to send.";
+        current.sync.nbpdcl.lastError = "";
+        current.sync.nbpdcl.running = false;
+      });
+      return;
+    }
+    const result = await nbpdclSend(nbpdclConfig().monthlyUrl, picked.rows);
     const message = result.ok ? `Sent ${month} for ${result.sent} plants.` : result.message;
     withLatestDb((current) => {
+      recordPush(current, "monthly", month, result);
       current.sync.nbpdcl.lastRunAt = new Date().toISOString();
       current.sync.nbpdcl.lastMessage = message;
       current.sync.nbpdcl.lastError = result.ok ? "" : message;

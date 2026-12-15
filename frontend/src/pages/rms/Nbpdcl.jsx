@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
-import { Alert, Button, Card, Col, Form, Row, Table } from "react-bootstrap";
+import { Alert, Button, Card, Col, Form, Modal, Row, Table } from "react-bootstrap";
 import Layout from "../../layout/default";
 import Block from "../../components/Block/Block";
 import { api } from "../../data/api";
@@ -9,6 +9,21 @@ import { PageHead, TablePager, usePaged } from "./bits";
 
 function currentMonth() {
   return new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" }).slice(0, 7);
+}
+
+function failureText(err) {
+  const message = err?.message || "The request failed.";
+  if (/failed to fetch|networkerror|load failed/i.test(message)) return "Could not reach the portal.";
+  return message;
+}
+
+function batchDetail(data) {
+  const batches = data?.batches || [];
+  if (!batches.length) return "";
+  return batches.map((batch, index) => {
+    const status = batch.status ? `status ${batch.status}` : "no response";
+    return `Batch ${index + 1}: ${batch.count} plants, ${status}${batch.body ? `\n${batch.body}` : ""}`;
+  }).join("\n\n");
 }
 
 function Field({ value, missing, numeric = false }) {
@@ -28,6 +43,8 @@ function Nbpdcl() {
   const [onlyMissing, setOnlyMissing] = useState(false);
   const [picked, setPicked] = useState(null);
   const [schedule, setSchedule] = useState(null);
+  const [popup, setPopup] = useState(null);
+  const [popupOpen, setPopupOpen] = useState(false);
 
   const load = () => {
     api("/api/nbpdcl")
@@ -46,7 +63,7 @@ function Nbpdcl() {
     return rows.filter((row) => {
       if (onlyMissing && !row.missing?.length) return false;
       if (!needle) return true;
-      return [row.uscno, row.consumerId, row.consumerName, row.district, row.meterSerialNo, ...(row.missing || [])].join(" ").toLowerCase().includes(needle);
+      return [row.uscno, row.consumerId, row.consumerName, row.district, row.meterSerialNo, row.sendMessage, ...(row.missing || [])].join(" ").toLowerCase().includes(needle);
     });
   }, [preview, query, onlyMissing]);
   const pager = usePaged(filtered);
@@ -87,6 +104,9 @@ function Nbpdcl() {
     delete body.included;
     delete body.missing;
     delete body.readingDays;
+    delete body.sent;
+    delete body.sendMessage;
+    delete body.sendAt;
     return body;
   }
 
@@ -103,14 +123,32 @@ function Nbpdcl() {
         ? await api("/api/nbpdcl/monthly", { method: "POST", body })
         : await api("/api/nbpdcl/gen-meter", { method: "POST", body });
       setSendResult(data);
-      setNote(data.last?.message || data.message || "Sent.");
+      if (data.ok === false) {
+        setPopup({ title: "Send failed", message: data.message || "NBPDCL rejected the send.", detail: batchDetail(data) });
+        setPopupOpen(true);
+      } else {
+        setNote(data.last?.message || data.message || "Sent.");
+      }
+      try { await refreshPreview(); } catch { /* the send result is already on screen */ }
       load();
     } catch (err) {
-      setError(err.message);
+      setPopup({ title: "Send failed", message: failureText(err), detail: batchDetail(err.data) });
+      setPopupOpen(true);
+      try { await refreshPreview(); } catch { /* keep the send error visible */ }
       load();
     } finally {
       setBusy("");
     }
+  };
+
+  const refreshPreview = async () => {
+    if (!preview) return;
+    const path = preview.kind === "monthly"
+      ? `/api/nbpdcl/preview?kind=monthly&month=${encodeURIComponent(preview.month)}`
+      : "/api/nbpdcl/preview?kind=meter";
+    const data = await api(path);
+    setPreview(data);
+    setPicked((current) => data.rows?.find((row) => row.consumerId === current?.consumerId) || null);
   };
 
   const ready = Boolean(info?.nbpdcl?.ready);
@@ -131,7 +169,7 @@ function Nbpdcl() {
             <Card className="mb-3">
               <Card.Body>
                 <h3 className="rms-chart-title">Automatic generation</h3>
-                <p className="rms-chart-sub mb-3">Once each day, at the time below, the current month’s generation is sent for every plant with a USC number.</p>
+                <p className="rms-chart-sub mb-3">Once each day, at the time below, the current month’s generation is sent for plants that have not been sent yet. A plant that was already sent stays out until you send that plant again.</p>
                 {schedule && (
                   <Form onSubmit={async (event) => {
                     event.preventDefault();
@@ -217,7 +255,8 @@ function Nbpdcl() {
                       const data = await api("/api/nbpdcl/sign-in", { method: "POST", body: {} });
                       setNote(data.last?.message || "Signed in to NBPDCL.");
                     } catch (err) {
-                      setError(err.message);
+                      setPopup({ title: "Sign-in failed", message: failureText(err) });
+                      setPopupOpen(true);
                     } finally {
                       setBusy("");
                       load();
@@ -256,7 +295,7 @@ function Nbpdcl() {
                   <p className="rms-chart-sub mb-0">{picked ? `Plant ${picked.uscno}` : "One plant, in the format that is posted"}</p>
                   {picked && (
                     <Button size="sm" disabled={!ready || Boolean(busy) || !picked.included} onClick={() => send(picked)}>
-                      {busy === `send-${picked.consumerId}` ? "Sending…" : "Send this plant"}
+                      {busy === `send-${picked.consumerId}` ? "Sending…" : picked.sent ? "Send this plant again" : "Send this plant"}
                     </Button>
                   )}
                 </div>
@@ -269,15 +308,15 @@ function Nbpdcl() {
                   <div>
                     <h3 className="rms-chart-title mb-1">{preview.kind === "monthly" ? `Monthly generation · ${preview.month}` : "Generation meter stock"}</h3>
                     <p className="rms-chart-sub mb-0">
-                      {formatNumber(preview.included)} plants will be sent
+                      {formatNumber(preview.pending || 0)} not sent yet
+                      {preview.alreadySent ? ` · ${formatNumber(preview.alreadySent)} already sent` : ""}
                       {preview.kind === "monthly" ? ` · ${formatNumber(preview.totalKwh, 2)} kWh` : ""}
-                      {preview.ready ? ` · ${formatNumber(preview.ready)} complete` : ""}
                       {preview.incomplete ? ` · ${formatNumber(preview.incomplete)} with missing details` : ""}
                       {preview.excluded ? ` · ${formatNumber(preview.excluded)} left out, no USC number` : ""}
                     </p>
                   </div>
-                  <Button disabled={!ready || !reviewed || !preview.included || Boolean(busy)} onClick={() => send()}>
-                    {busy === "send" ? "Sending…" : preview.kind === "monthly" ? "Send all for this month" : "Send all meter stock"}
+                  <Button disabled={!ready || !reviewed || !preview.pending || Boolean(busy)} onClick={() => send()}>
+                    {busy === "send" ? "Sending…" : preview.kind === "monthly" ? "Send plants not sent yet" : "Send plants not sent yet"}
                   </Button>
                 </div>
                 {Object.keys(preview.missingCounts || {}).length > 0 && (
@@ -329,6 +368,7 @@ function Nbpdcl() {
                           </>
                         )}
                         <th>Missing on this plant</th>
+                        <th>Result</th>
                         <th></th>
                       </tr>
                     </thead>
@@ -338,7 +378,7 @@ function Nbpdcl() {
                         return (
                         <tr key={`${row.sid}-${row.consumerId}-${row.uscno}`}>
                           <td>
-                            <div>{row.included ? "Yes" : "No"}</div>
+                            <div>{row.sent ? "Yes" : "No"}</div>
                             {row.consumerId && <Link to={`/plants/${encodeURIComponent(row.consumerId)}/edit`}>Edit</Link>}
                           </td>
                           {preview.kind === "meter" ? (
@@ -369,6 +409,14 @@ function Nbpdcl() {
                           )}
                           <td>{gaps.length ? gaps.join(", ") : "Complete"}</td>
                           <td>
+                            {row.sendMessage ? (
+                              <span style={{ color: row.sent ? "#047857" : "#b91c1c" }}>
+                                {row.sendMessage}
+                                {row.sendAt ? <span className="d-block rms-chart-sub">{new Date(row.sendAt).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })}</span> : null}
+                              </span>
+                            ) : "—"}
+                          </td>
+                          <td>
                             {row.included ? (
                               <Button
                                 size="sm"
@@ -376,7 +424,7 @@ function Nbpdcl() {
                                 disabled={Boolean(busy)}
                                 onClick={() => setPicked(row)}
                               >
-                                {picked?.consumerId === row.consumerId ? "Chosen" : "Send"}
+                                {picked?.consumerId === row.consumerId ? "Chosen" : row.sent ? "Send again" : "Send"}
                               </Button>
                             ) : "—"}
                           </td>
@@ -385,7 +433,7 @@ function Nbpdcl() {
                       })}
                       {pager.total === 0 && (
                         <tr>
-                          <td colSpan={preview.kind === "monthly" ? 9 : 16}>No plants match this view.</td>
+                          <td colSpan={preview.kind === "monthly" ? 10 : 17}>No plants match this view.</td>
                         </tr>
                       )}
                     </tbody>
@@ -411,6 +459,18 @@ function Nbpdcl() {
           </>
         )}
       </Block>
+      <Modal show={popupOpen} onHide={() => setPopupOpen(false)} onExited={() => setPopup(null)} centered scrollable>
+        <Modal.Header closeButton>
+          <Modal.Title as="h4">{popup?.title || "NBPDCL"}</Modal.Title>
+        </Modal.Header>
+        <Modal.Body>
+          <p className="mb-0" style={{ whiteSpace: "pre-wrap" }}>{popup?.message}</p>
+          {popup?.detail ? <pre className="rms-mono mt-3 mb-0" style={{ whiteSpace: "pre-wrap" }}>{popup.detail}</pre> : null}
+        </Modal.Body>
+        <Modal.Footer>
+          <Button variant="primary" onClick={() => setPopupOpen(false)}>Close</Button>
+        </Modal.Footer>
+      </Modal>
     </Layout>
   );
 }

@@ -67,11 +67,20 @@ export async function nbpdclToken({ force = false } = {}) {
     grant_type: "password",
     client_id: config.clientId,
   });
-  const response = await fetch(config.tokenUrl, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body,
-  });
+  let response;
+  try {
+    response = await fetch(config.tokenUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body,
+    });
+  } catch (err) {
+    cached = null;
+    const cause = err?.cause?.message || err?.cause?.code || "";
+    const error = new Error(cause ? `Could not reach NBPDCL. ${cause}` : "Could not reach NBPDCL.");
+    error.status = 502;
+    throw error;
+  }
   const payload = await readBody(response);
   if (!response.ok || !payload?.access_token) {
     cached = null;
@@ -86,14 +95,22 @@ export async function nbpdclToken({ force = false } = {}) {
 }
 
 async function postJson(url, rows, token) {
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify(rows),
-  });
+  let response;
+  try {
+    response = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(rows),
+    });
+  } catch (err) {
+    const cause = err?.cause?.message || err?.cause?.code || "";
+    const error = new Error(cause ? `Could not reach NBPDCL. ${cause}` : "Could not reach NBPDCL.");
+    error.status = 502;
+    throw error;
+  }
   const payload = await readBody(response);
   return { ok: response.ok, status: response.status, body: payload };
 }
@@ -114,7 +131,13 @@ export async function nbpdclSend(url, rows) {
   const results = [];
   for (const batch of batches) {
     const result = await nbpdclPost(url, batch);
-    results.push({ count: batch.length, status: result.status, ok: result.ok, body: excerpt(result.body) });
+    results.push({
+      count: batch.length,
+      status: result.status,
+      ok: result.ok,
+      body: excerpt(result.body),
+      consumerIds: batch.map((row) => row.consumerId).filter(Boolean),
+    });
     if (!result.ok) break;
   }
   const sent = results.filter((item) => item.ok).reduce((sum, item) => sum + item.count, 0);
