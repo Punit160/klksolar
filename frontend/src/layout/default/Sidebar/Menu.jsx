@@ -213,6 +213,9 @@ function Menu() {
                 <MenuItem>
                     <MenuItemLink icon="link" text="Plant link" to="/integration"/>
                 </MenuItem>
+                <MenuItem>
+                    <MenuItemLink icon="upload" text="NBPDCL" to="/nbpdcl"/>
+                </MenuItem>
             </>
         )}
     </MenuList>

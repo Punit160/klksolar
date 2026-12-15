@@ -15,6 +15,7 @@ import {
 } from "./lib/sunray.js";
 import { addLog, buildReport, eachDate, ensureOps, serialProblem, storeReading } from "./lib/records.js";
 import { SLOT_TIMES, enteredKwh, manualEntries, manualFor, maskedPlant, presentReading } from "./lib/manual.js";
+import { nbpdclConfig, nbpdclPublic, nbpdclSend, nbpdclToken } from "./lib/nbpdcl.js";
 
 const ROLES = {
   admin: ["users", "integration", "import", "plants.write", "reports"],
@@ -418,9 +419,9 @@ function sendFailure(res, err) {
   res.status(status).json({ message: err.message || "The plant API call failed.", error_code: err.code || "" });
 }
 
-async function postStation(db, plant, { deleting = false } = {}) {
+async function postStation(db, plant, { deleting = false, updating = false } = {}) {
   const integration = ensureIntegration(db);
-  const problem = validateStation(plant, { deleting });
+  const problem = validateStation(plant, { deleting, updating });
   if (problem) {
     const error = new Error(problem);
     error.status = 400;
@@ -475,22 +476,22 @@ app.put("/api/plants/:consumerId", auth, allow("plants.write"), async (req, res)
       return;
     }
     const current = req.db.plants[index];
-    const deleting = !Array.isArray(req.body.materials) || req.body.materials.length === 0;
-    if (deleting) {
-      await postStation(req.db, current, { deleting: true });
-      req.db.plants.splice(index, 1);
-      saveDb(req.db);
-      res.json({ ok: true, deleted: true });
-      return;
-    }
-    const plant = { ...current, ...req.body, sid: current.sid, server_consumer_id: current.server_consumer_id };
-    const outcome = await postStation(req.db, plant);
-    if (!outcome.posted) {
+    const plant = {
+      ...current,
+      ...req.body,
+      sid: current.sid,
+      hoymiles: current.hoymiles,
+      generation: current.generation,
+      server_consumer_id: current.server_consumer_id,
+    };
+    const outcome = await postStation(req.db, plant, { updating: true });
+    if (current.hoymiles) plant.registration = current.registration;
+    else if (!outcome.posted) {
       plant.registration = {
-        ...(plant.registration || {}),
-        status: "stored",
-        message: "Stored in KLK Solar. Turn on the API connection to post this plant.",
-        error_code: plant.registration?.error_code || "",
+        ...(current.registration || {}),
+        status: current.registration?.status || "stored",
+        message: current.registration?.message || "Stored from the plant record.",
+        error_code: current.registration?.error_code || "",
       };
     }
     req.db.plants[index] = plant;
@@ -664,6 +665,283 @@ app.get("/api/plants/:consumerId/generation", auth, async (req, res) => {
 
 app.get("/api/integration", auth, allow("integration"), (req, res) => {
   res.json({ integration: publicIntegration(ensureIntegration(req.db)) });
+});
+
+let nbpdclLast = null;
+
+function filled(value) {
+  return String(value ?? "").trim();
+}
+
+function meterSerial(plant) {
+  const materials = [
+    ...(Array.isArray(plant.materials) ? plant.materials : []),
+    ...(Array.isArray(plant.installation?.materials) ? plant.installation.materials : []),
+  ];
+  const meter = materials.find((item) => item.material_type === "meter" && filled(item.serial_number));
+  if (meter) return filled(meter.serial_number);
+  const dtu = materials.find((item) => item.material_type === "dtu" && filled(item.serial_number));
+  if (dtu) return filled(dtu.serial_number);
+  return filled(plant.dtu?.serial_number);
+}
+
+function consumerName(consumer = {}) {
+  return [consumer.first_name, consumer.middle_name, consumer.last_name].map(filled).filter(Boolean).join(" ");
+}
+
+function coordMissing(value) {
+  if (!filled(value)) return true;
+  return !Number.isFinite(Number(value));
+}
+
+const METER_GAPS = [
+  ["uscno", "USC number", (row) => !filled(row.uscno)],
+  ["consumerId", "Consumer id", (row) => !filled(row.consumerId)],
+  ["consumerName", "Consumer name", (row) => !filled(row.consumerName)],
+  ["mobile", "Mobile", (row) => !filled(row.mobile)],
+  ["address", "Address", (row) => !filled(row.address)],
+  ["district", "District", (row) => !filled(row.district)],
+  ["state", "State", (row) => !filled(row.state)],
+  ["pincode", "Pincode", (row) => !filled(row.pincode)],
+  ["latitude", "Latitude", (row) => coordMissing(row.latitude)],
+  ["longitude", "Longitude", (row) => coordMissing(row.longitude)],
+  ["capacityKw", "Capacity", (row) => !(Number(row.capacityKw) > 0)],
+  ["meterSerialNo", "Meter serial", (row) => !filled(row.meterSerialNo)],
+];
+
+const MONTH_GAPS = [
+  ["uscno", "USC number", (row) => !filled(row.uscno)],
+  ["consumerId", "Consumer id", (row) => !filled(row.consumerId)],
+  ["billMonth", "Month", (row) => !filled(row.billMonth)],
+  ["generationKwh", "Generation this month", (row) => row.readingDays === 0],
+  ["capacityKw", "Capacity", (row) => !(Number(row.capacityKw) > 0)],
+  ["meterSerialNo", "Meter serial", (row) => !filled(row.meterSerialNo)],
+];
+
+function portalRow(row, checks) {
+  const missing = checks.filter((item) => item[2](row)).map((item) => item[1]);
+  return { ...row, included: Boolean(filled(row.uscno)), missing };
+}
+
+function pushBody(row) {
+  const body = { ...row };
+  delete body.sid;
+  delete body.included;
+  delete body.missing;
+  delete body.readingDays;
+  return body;
+}
+
+function meterRows(plants) {
+  return plants.map((plant) => {
+    const consumer = plant.consumer || {};
+    return portalRow({
+      sid: plant.sid || "",
+      uscno: filled(consumer.uscno),
+      consumerId: filled(consumer.consumer_id),
+      consumerName: consumerName(consumer),
+      mobile: filled(consumer.mobile_primary),
+      address: filled(consumer.address_line1),
+      district: filled(consumer.district_name),
+      state: filled(consumer.state),
+      pincode: filled(consumer.pincode),
+      latitude: consumer.latitude ?? "",
+      longitude: consumer.longitude ?? "",
+      discom: filled(consumer.distribution) || "NBPDCL",
+      capacityKw: Number(plant.installation?.system_capacity_kw) || 0,
+      meterSerialNo: meterSerial(plant),
+    }, METER_GAPS);
+  });
+}
+
+function monthKwh(db, plant, month) {
+  const today = todayIST();
+  let total = 0;
+  let days = 0;
+  for (const date of monthDates(month)) {
+    if (date > today) continue;
+    const stored = plant.generation?.[date]?.summary?.total_energy_kwh;
+    if (stored == null) continue;
+    days += 1;
+    const entry = manualFor(db, plant.consumer?.consumer_id, date);
+    const kwh = entry ? enteredKwh(plant, entry, date) : Number(stored) || 0;
+    total += kwh;
+  }
+  return { kwh: Math.round(total * 1000) / 1000, days };
+}
+
+function monthlyRows(db, plants, month) {
+  return plants.map((plant) => {
+    const reading = monthKwh(db, plant, month);
+    return portalRow({
+      sid: plant.sid || "",
+      uscno: filled(plant.consumer?.uscno),
+      consumerId: filled(plant.consumer?.consumer_id),
+      billMonth: month,
+      generationKwh: reading.kwh,
+      readingDays: reading.days,
+      capacityKw: Number(plant.installation?.system_capacity_kw) || 0,
+      meterSerialNo: meterSerial(plant),
+    }, MONTH_GAPS);
+  });
+}
+
+function previewPack(kind, rows, extra = {}) {
+  const included = rows.filter((row) => row.included);
+  const missingCounts = {};
+  for (const row of rows) {
+    for (const label of row.missing) missingCounts[label] = (missingCounts[label] || 0) + 1;
+  }
+  const sample = included[0] ? pushBody(included[0]) : null;
+  return {
+    kind,
+    total: rows.length,
+    included: included.length,
+    ready: included.filter((row) => row.missing.length === 0).length,
+    incomplete: included.filter((row) => row.missing.length > 0).length,
+    excluded: rows.length - included.length,
+    missingCounts,
+    batchSize: 50,
+    sample,
+    rows,
+    ...extra,
+  };
+}
+
+function selectPushRows(rows, consumerId) {
+  const id = String(consumerId || "").trim();
+  const included = rows.filter((row) => row.included);
+  if (!id) return { rows: included.map(pushBody) };
+  const match = rows.find((row) => row.consumerId === id || String(row.uscno) === id);
+  if (!match) return { error: "Plant not found.", status: 404 };
+  if (!match.included) return { error: "This plant has no USC number, so it cannot be sent.", status: 400 };
+  return { rows: [pushBody(match)], label: match.uscno || match.consumerId };
+}
+
+function rememberNbpdcl(db, action, result) {
+  nbpdclLast = {
+    action,
+    ok: result.ok,
+    at: new Date().toISOString(),
+    message: result.message,
+    sent: result.sent ?? 0,
+    total: result.total ?? 0,
+  };
+  addLog(db, {
+    apiName: action,
+    status: result.ok ? "success" : "error",
+    message: result.message,
+    response: { sent: result.sent ?? 0, total: result.total ?? 0, batches: result.batches || [] },
+  });
+  saveDb(db);
+  return nbpdclLast;
+}
+
+function clockIST() {
+  return new Date().toLocaleTimeString("en-GB", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).slice(0, 5);
+}
+
+app.get("/api/nbpdcl", auth, allow("integration"), (req, res) => {
+  ensureOps(req.db);
+  res.json({ nbpdcl: nbpdclPublic(), schedule: req.db.sync.nbpdcl, last: nbpdclLast });
+});
+
+app.put("/api/nbpdcl/schedule", auth, allow("integration"), (req, res) => {
+  ensureOps(req.db);
+  const time = String(req.body?.time || "").trim();
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) {
+    res.status(400).json({ message: "Choose a time as HH:MM." });
+    return;
+  }
+  req.db.sync.nbpdcl.enabled = Boolean(req.body.enabled);
+  req.db.sync.nbpdcl.time = time;
+  saveDb(req.db);
+  res.json({ schedule: req.db.sync.nbpdcl });
+});
+
+app.get("/api/nbpdcl/preview", auth, allow("integration"), (req, res) => {
+  const kind = String(req.query.kind || "");
+  if (kind === "meter") {
+    const rows = meterRows(req.db.plants);
+    res.json(previewPack("meter", rows, { url: nbpdclConfig().meterUrl }));
+    return;
+  }
+  if (kind === "monthly") {
+    const month = String(req.query.month || "").trim();
+    if (!/^\d{4}-\d{2}$/.test(month)) {
+      res.status(400).json({ message: "month is required as YYYY-MM." });
+      return;
+    }
+    const rows = monthlyRows(req.db, req.db.plants, month);
+    const totalKwh = Math.round(rows.filter((row) => row.included).reduce((sum, row) => sum + (Number(row.generationKwh) || 0), 0) * 1000) / 1000;
+    res.json(previewPack("monthly", rows, { month, totalKwh, url: nbpdclConfig().monthlyUrl }));
+    return;
+  }
+  res.status(400).json({ message: "Choose meter stock or monthly generation." });
+});
+
+app.post("/api/nbpdcl/sign-in", auth, allow("integration"), async (req, res) => {
+  try {
+    await nbpdclToken({ force: true });
+    const last = rememberNbpdcl(req.db, "NBPDCL sign-in", { ok: true, message: "Signed in to NBPDCL." });
+    res.json({ ok: true, last });
+  } catch (err) {
+    const last = rememberNbpdcl(req.db, "NBPDCL sign-in", { ok: false, message: err.message });
+    res.status(502).json({ message: err.message, last });
+  }
+});
+
+app.post("/api/nbpdcl/gen-meter", auth, allow("integration"), async (req, res) => {
+  try {
+    const config = nbpdclConfig();
+    const picked = selectPushRows(meterRows(req.db.plants), req.body?.consumerId);
+    if (picked.error) {
+      res.status(picked.status).json({ message: picked.error });
+      return;
+    }
+    const rows = picked.rows;
+    if (!rows.length) {
+      res.status(400).json({ message: "No plants with a USC number are ready to send." });
+      return;
+    }
+    const result = await nbpdclSend(config.meterUrl, rows);
+    if (picked.label) result.message = result.ok ? `Sent USC ${picked.label}.` : result.message;
+    const last = rememberNbpdcl(req.db, picked.label ? `Generation meter stock ${picked.label}` : "Generation meter stock", result);
+    res.status(result.ok ? 200 : 502).json({ ...result, last });
+  } catch (err) {
+    const last = rememberNbpdcl(req.db, "Generation meter stock", { ok: false, message: err.message });
+    res.status(502).json({ message: err.message, last });
+  }
+});
+
+app.post("/api/nbpdcl/monthly", auth, allow("integration"), async (req, res) => {
+  const month = String(req.body?.month || "").trim();
+  if (!/^\d{4}-\d{2}$/.test(month)) {
+    res.status(400).json({ message: "month is required as YYYY-MM." });
+    return;
+  }
+  try {
+    const config = nbpdclConfig();
+    const picked = selectPushRows(monthlyRows(req.db, req.db.plants, month), req.body?.consumerId);
+    if (picked.error) {
+      res.status(picked.status).json({ message: picked.error });
+      return;
+    }
+    const rows = picked.rows;
+    if (!rows.length) {
+      res.status(400).json({ message: "No plants with a USC number are ready to send." });
+      return;
+    }
+    const result = await nbpdclSend(config.monthlyUrl, rows);
+    result.message = result.ok
+      ? (picked.label ? `Sent ${month} for USC ${picked.label}.` : `Sent ${month} for ${result.sent} plants.`)
+      : result.message;
+    const last = rememberNbpdcl(req.db, picked.label ? `Monthly generation ${picked.label}` : "Monthly generation", result);
+    res.status(result.ok ? 200 : 502).json({ ...result, last });
+  } catch (err) {
+    const last = rememberNbpdcl(req.db, "Monthly generation", { ok: false, message: err.message });
+    res.status(502).json({ message: err.message, last });
+  }
 });
 
 app.put("/api/integration", auth, allow("integration"), (req, res) => {
@@ -1236,12 +1514,63 @@ app.put("/api/manual-generation", auth, allow("users"), (req, res) => {
 
 const port = process.env.PORT || 4002;
 
+let nbpdclPushing = false;
+
+async function runScheduledNbpdcl() {
+  const db = ensureDb();
+  const schedule = db.sync?.nbpdcl;
+  if (!schedule?.enabled || nbpdclPushing) return;
+  const today = todayIST();
+  if (schedule.lastRunOn === today || clockIST() < schedule.time) return;
+  nbpdclPushing = true;
+  withLatestDb((latest) => {
+    latest.sync.nbpdcl.running = true;
+    latest.sync.nbpdcl.lastRunOn = today;
+  });
+  const month = today.slice(0, 7);
+  try {
+    if (!nbpdclConfig().ready) throw new Error("NBPDCL sign-in is not set on the server.");
+    const latest = loadDb();
+    const rows = monthlyRows(latest, latest.plants, month).filter((row) => row.included).map(pushBody);
+    if (!rows.length) throw new Error("No plants with a USC number are ready to send.");
+    const result = await nbpdclSend(nbpdclConfig().monthlyUrl, rows);
+    const message = result.ok ? `Sent ${month} for ${result.sent} plants.` : result.message;
+    withLatestDb((current) => {
+      current.sync.nbpdcl.lastRunAt = new Date().toISOString();
+      current.sync.nbpdcl.lastMessage = message;
+      current.sync.nbpdcl.lastError = result.ok ? "" : message;
+      current.sync.nbpdcl.running = false;
+      addLog(current, {
+        apiName: "Automatic monthly generation",
+        status: result.ok ? "success" : "error",
+        message,
+        response: { sent: result.sent, total: result.total, batches: result.batches || [] },
+      });
+    });
+  } catch (err) {
+    withLatestDb((current) => {
+      current.sync.nbpdcl.lastRunAt = new Date().toISOString();
+      current.sync.nbpdcl.lastMessage = "";
+      current.sync.nbpdcl.lastError = err.message;
+      current.sync.nbpdcl.running = false;
+      addLog(current, { apiName: "Automatic monthly generation", status: "error", message: err.message });
+    });
+    console.error("NBPDCL generation push failed", err.message);
+  } finally {
+    nbpdclPushing = false;
+  }
+}
+
 function startSchedules() {
   setTimeout(() => {
     refreshLivePlants(ensureDb(), { limit: 0 }).catch((err) => {
       console.error("Plant list sync failed", err.message);
     });
   }, 1000);
+
+  setInterval(() => {
+    runScheduledNbpdcl().catch((err) => console.error("NBPDCL generation push failed", err.message));
+  }, 60 * 1000);
 
   setInterval(() => {
     const db = ensureDb();

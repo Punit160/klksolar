@@ -22,6 +22,7 @@ import WorkingReport from '../pages/rms/WorkingReport';
 import Users from '../pages/rms/Users';
 import ImportPlants from '../pages/rms/ImportPlants';
 import Integration from '../pages/rms/Integration';
+import Nbpdcl from '../pages/rms/Nbpdcl';
 import ManualGeneration from '../pages/rms/ManualGeneration';
 import HomeEcommerce from '../pages/HomeEcommerce';
 import HomeProject from '../pages/HomeProject';
@@ -155,6 +156,7 @@ function Router() {
             <Route path="users" element={<Guard permission="users"><Users /></Guard>} />
             <Route path="generation/entry" element={<Guard permission="users"><ManualGeneration /></Guard>} />
             <Route path="integration" element={<Guard permission="integration"><Integration /></Guard>} />
+            <Route path="nbpdcl" element={<Guard permission="integration"><Nbpdcl /></Guard>} />
             <Route path="reports/generation" element={<Guard><GenerationReport /></Guard>} />
             <Route path="reports/working" element={<Guard><WorkingReport /></Guard>} />
             <Route path="home-ecommerce" element={<HomeEcommerce />} />

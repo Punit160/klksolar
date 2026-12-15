@@ -103,10 +103,16 @@ export function stationPayload(plant, { deleting = false } = {}) {
   return { consumer: consumerBody, installation: installationBody, materials };
 }
 
-export function validateStation(plant, { deleting = false } = {}) {
+export function validateStation(plant, { deleting = false, updating = false } = {}) {
   const consumer = plant.consumer || {};
   if (missing(consumer.consumer_id)) return "consumer.consumer_id is required.";
   if (deleting) return "";
+  if (updating) {
+    if (missing(consumer.uscno)) return "USC number is required.";
+    if (missing(consumer.first_name)) return "First name is required.";
+    if (!(Number(plant.installation?.system_capacity_kw) > 0)) return "System capacity in kW is required.";
+    return "";
+  }
 
   const required = [
     ["uscno", "USC number"],
@@ -430,13 +436,23 @@ export function mergeCloudPlant(existing, row) {
   existing.registration = fresh.registration;
   const latitude = existing.consumer?.latitude;
   const longitude = existing.consumer?.longitude;
-  existing.consumer = { ...fresh.consumer, ...existing.consumer, first_name: fresh.consumer.first_name, consumer_id: existing.consumer?.consumer_id || fresh.consumer.consumer_id };
+  existing.consumer = {
+    ...fresh.consumer,
+    ...existing.consumer,
+    first_name: existing.consumer?.first_name || fresh.consumer.first_name,
+    consumer_id: existing.consumer?.consumer_id || fresh.consumer.consumer_id,
+  };
   if (latitude !== "" && latitude != null) existing.consumer.latitude = latitude;
   if (longitude !== "" && longitude != null) existing.consumer.longitude = longitude;
   const station = String(existing.consumer.first_name || "").toLowerCase();
   const surname = String(existing.consumer.last_name || "").trim();
   if (surname && station.includes(surname.toLowerCase())) existing.consumer.last_name = "";
-  existing.installation = { ...fresh.installation, ...existing.installation, system_capacity_kw: fresh.installation.system_capacity_kw };
+  const keptCapacity = Number(existing.installation?.system_capacity_kw);
+  existing.installation = {
+    ...fresh.installation,
+    ...existing.installation,
+    system_capacity_kw: keptCapacity > 0 ? keptCapacity : fresh.installation.system_capacity_kw,
+  };
   if (!existing.deviceMode) existing.deviceMode = "pending";
   if (!Array.isArray(existing.materials)) existing.materials = [];
   return existing;

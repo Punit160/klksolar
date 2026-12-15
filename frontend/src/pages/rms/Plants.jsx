@@ -142,6 +142,7 @@ function Plants() {
                     <th className="rms-num">CUF</th>
                     <th>Working</th>
                     <th>Connection</th>
+                    {can("plants.write") && <th></th>}
                   </tr>
                 </thead>
                 <tbody>
@@ -170,12 +171,13 @@ function Plants() {
                         <td className="rms-num">{summary.sunshine_hours > 0 ? `${formatNumber(summary.cuf, 1)}%` : "—"}</td>
                         <td><WorkingBadge state={workingState(plant, reportDate, summary)} /></td>
                         <td>{plant.hoymiles ? <span className="rms-chip">Connected</span> : <span className="rms-pill rms-pill-none">Not connected</span>}</td>
+                        {can("plants.write") && <td><Link to={`/plants/${plant.consumer.consumer_id}/edit`}>Edit</Link></td>}
                       </tr>
                     );
                   })}
                   {rows.length === 0 && (
                     <tr>
-                      <td colSpan={10} className="text-light">{plantsReady ? "No plants match these filters." : "Loading plants."}</td>
+                      <td colSpan={can("plants.write") ? 11 : 10} className="text-light">{plantsReady ? "No plants match these filters." : "Loading plants."}</td>
                     </tr>
                   )}
                 </tbody>

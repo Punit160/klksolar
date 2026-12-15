@@ -40,17 +40,37 @@ function blankForm() {
   };
 }
 
+const DISCOMS = ["NBPDCL", "SBPDCL", "APCPDCL", "APSPDCL", "APEPDCL"];
+
+function text(value) {
+  return String(value ?? "").trim();
+}
+
 function fromPlant(plant) {
-  return {
-    ...plant.consumer,
-    latitude: plant.consumer.latitude ?? "",
-    longitude: plant.consumer.longitude ?? "",
-    system_capacity_kw: plant.installation.system_capacity_kw ?? "",
-    panel_count: plant.installation.panel_count ?? "",
-    inverter_capacity_kw: plant.installation.inverter_capacity_kw ?? "",
-    completion_date: plant.installation.completion_date ? plant.installation.completion_date.slice(0, 16) : "",
-    materials: plant.materials.length ? plant.materials.map((item) => ({ ...item })) : [{ ...EMPTY_MATERIAL }],
-  };
+  const consumer = plant.consumer || {};
+  const materials = (Array.isArray(plant.materials) ? plant.materials : []).map((item) => ({
+    material_name: item.material_name || "",
+    material_type: item.material_type || "microinverter",
+    serial_number: item.serial_number || "",
+    quantity: item.quantity || 1,
+  }));
+  const hasDtu = materials.some((item) => item.material_type === "dtu" && text(item.serial_number));
+  if (!hasDtu && plant.dtu?.serial_number) {
+    materials.unshift({ material_name: "DTU Unit", material_type: "dtu", serial_number: plant.dtu.serial_number, quantity: 1 });
+  }
+  if (!materials.length) materials.push({ ...EMPTY_MATERIAL });
+  const form = { ...blankForm(), ...consumer, materials };
+  for (const key of Object.keys(blankForm())) {
+    if (key !== "materials" && form[key] == null) form[key] = "";
+  }
+  form.latitude = consumer.latitude ?? "";
+  form.longitude = consumer.longitude ?? "";
+  form.distribution = consumer.distribution || "NBPDCL";
+  form.system_capacity_kw = plant.installation?.system_capacity_kw ?? "";
+  form.panel_count = plant.installation?.panel_count ?? "";
+  form.inverter_capacity_kw = plant.installation?.inverter_capacity_kw ?? "";
+  form.completion_date = plant.installation?.completion_date ? String(plant.installation.completion_date).slice(0, 16) : "";
+  return form;
 }
 
 function PlantForm() {
@@ -78,23 +98,27 @@ function PlantForm() {
 
   const submit = async (event) => {
     event.preventDefault();
-    const required = ["consumer_id", "uscno", "first_name", "address_line1", "district_name", "state", "latitude", "longitude", "system_capacity_kw"];
-    const missing = required.filter((key) => String(form[key]).trim() === "");
+    const required = existing
+      ? ["consumer_id", "uscno", "first_name", "system_capacity_kw"]
+      : ["consumer_id", "uscno", "first_name", "address_line1", "district_name", "state", "latitude", "longitude", "system_capacity_kw"];
+    const missing = required.filter((key) => String(form[key] ?? "").trim() === "");
     if (missing.length) {
-      setError("Fill every required field. Consumer id, USC number, name, address, district, state, coordinates, and system capacity are required.");
+      setError(existing
+        ? "Consumer id, USC number, name, and system capacity are required. Fill the other details when you have them."
+        : "Fill every required field. Consumer id, USC number, name, address, district, state, coordinates, and system capacity are required.");
       return;
     }
-    const duplicate = plants.some((item) => item.consumer.consumer_id === form.consumer_id.trim() && item.consumer.consumer_id !== consumerId);
+    const duplicate = plants.some((item) => item.consumer.consumer_id === text(form.consumer_id) && item.consumer.consumer_id !== consumerId);
     if (duplicate) {
       setError("This consumer id is already registered.");
       return;
     }
     const materials = form.materials
-      .filter((item) => item.serial_number.trim() || item.material_name.trim())
+      .filter((item) => text(item.serial_number) || text(item.material_name))
       .map((item) => ({
-        material_name: item.material_name.trim() || item.material_type,
+        material_name: text(item.material_name) || item.material_type,
         material_type: item.material_type,
-        serial_number: item.serial_number.trim(),
+        serial_number: text(item.serial_number),
         quantity: Number(item.quantity) || 1,
       }));
     const blankMicro = materials.find((item) => item.material_type === "microinverter" && !item.serial_number);
@@ -106,8 +130,8 @@ function PlantForm() {
       setError("Every material row needs a serial number.");
       return;
     }
-    if (!materials.some((item) => item.material_type === "dtu" && item.serial_number)) {
-      setError("DTU_SN_EMPTY: The DTU serial number cannot be empty. The plant API creates a plant only when that serial is present and the DTU is online.");
+    if (!existing && !materials.some((item) => item.material_type === "dtu" && item.serial_number)) {
+      setError("A new plant needs a DTU serial number.");
       return;
     }
     if (materials.some((item) => !/^[A-Za-z0-9][A-Za-z0-9._-]{2,99}$/.test(item.serial_number))) {
@@ -122,27 +146,27 @@ function PlantForm() {
       deviceMode: existing?.deviceMode || "pending",
       registration: existing?.registration || { status: "success", message: "success", error_code: "" },
       consumer: {
-        consumer_id: form.consumer_id.trim(),
-        uscno: form.uscno.trim(),
-        first_name: form.first_name.trim(),
-        middle_name: form.middle_name.trim(),
-        last_name: form.last_name.trim(),
-        mobile_primary: form.mobile_primary.trim(),
-        address_line1: form.address_line1.trim(),
-        address_line2: form.address_line2.trim(),
-        district_name: form.district_name.trim(),
-        block_name: form.block_name.trim(),
-        panchayat_name: form.panchayat_name.trim(),
-        village_name: form.village_name.trim(),
-        state: form.state.trim(),
-        pincode: form.pincode.trim(),
-        latitude: Number(form.latitude),
-        longitude: Number(form.longitude),
+        consumer_id: text(form.consumer_id),
+        uscno: text(form.uscno),
+        first_name: text(form.first_name),
+        middle_name: text(form.middle_name),
+        last_name: text(form.last_name),
+        mobile_primary: text(form.mobile_primary),
+        address_line1: text(form.address_line1),
+        address_line2: text(form.address_line2),
+        district_name: text(form.district_name),
+        block_name: text(form.block_name),
+        panchayat_name: text(form.panchayat_name),
+        village_name: text(form.village_name),
+        state: text(form.state),
+        pincode: text(form.pincode),
+        latitude: String(form.latitude).trim() === "" ? "" : Number(form.latitude),
+        longitude: String(form.longitude).trim() === "" ? "" : Number(form.longitude),
         distribution: form.distribution,
-        cirname: form.cirname.trim(),
-        divname: form.divname.trim(),
-        subname: form.subname.trim(),
-        secname: form.secname.trim(),
+        cirname: text(form.cirname),
+        divname: text(form.divname),
+        subname: text(form.subname),
+        secname: text(form.secname),
       },
       installation: {
         installation_id: existing?.installation.installation_id || crypto.randomUUID(),
@@ -173,7 +197,7 @@ function PlantForm() {
     <Layout title={existing ? "Update plant" : "Register plant"} content="container">
       <PageHead
         title={existing ? "Update plant" : "Register plant"}
-        lead="These fields match the plant creation payload: consumer, installation, and materials."
+        lead={existing ? "Update the consumer, site, and meter details saved for this plant." : "Register a plant with the consumer, site, and meter details."}
         trail={[{ label: "Plants", to: "/plants" }, { label: existing ? "Update" : "Register" }]}
       />
       <Block>
@@ -189,23 +213,21 @@ function PlantForm() {
                 <Field label="Middle name" value={form.middle_name} onChange={setField("middle_name")} />
                 <Field label="Last name" value={form.last_name} onChange={setField("last_name")} />
                 <Field label="Mobile" value={form.mobile_primary} onChange={setField("mobile_primary")} />
-                <Field label="Address line 1" required wide value={form.address_line1} onChange={setField("address_line1")} />
+                <Field label="Address line 1" required={!existing} wide value={form.address_line1} onChange={setField("address_line1")} />
                 <Field label="Address line 2" wide value={form.address_line2} onChange={setField("address_line2")} />
-                <Field label="District" required value={form.district_name} onChange={setField("district_name")} />
+                <Field label="District" required={!existing} value={form.district_name} onChange={setField("district_name")} />
                 <Field label="Block" value={form.block_name} onChange={setField("block_name")} />
                 <Field label="Panchayat" value={form.panchayat_name} onChange={setField("panchayat_name")} />
                 <Field label="Village" value={form.village_name} onChange={setField("village_name")} />
-                <Field label="State" required value={form.state} onChange={setField("state")} />
+                <Field label="State" required={!existing} value={form.state} onChange={setField("state")} />
                 <Field label="Pincode" value={form.pincode} onChange={setField("pincode")} />
-                <Field label="Latitude" required value={form.latitude} onChange={setField("latitude")} />
-                <Field label="Longitude" required value={form.longitude} onChange={setField("longitude")} />
+                <Field label="Latitude" required={!existing} value={form.latitude} onChange={setField("latitude")} />
+                <Field label="Longitude" required={!existing} value={form.longitude} onChange={setField("longitude")} />
                 <Col md="4">
                   <Form.Group>
                     <Form.Label>DISCOM</Form.Label>
-                    <Form.Select value={form.distribution} onChange={setField("distribution")}>
-                      <option>APCPDCL</option>
-                      <option>APSPDCL</option>
-                      <option>APEPDCL</option>
+                    <Form.Select value={form.distribution || "NBPDCL"} onChange={setField("distribution")}>
+                      {[...new Set([form.distribution, ...DISCOMS].filter(Boolean))].map((name) => <option key={name}>{name}</option>)}
                     </Form.Select>
                   </Form.Group>
                 </Col>
@@ -242,7 +264,7 @@ function PlantForm() {
                   Add material
                 </Button>
               </div>
-              <p className="small text-light">Serial numbers come from the material photo. A plant is created only when the DTU is online. An empty materials list deletes the plant.</p>
+              <p className="small text-light">Blank material rows are left out. A serial already on the plant stays when you save the other details.</p>
               {form.materials.map((item, index) => (
                 <Row className="g-3 mb-3" key={index}>
                   <Col md="3">
@@ -283,7 +305,7 @@ function Field({ label, required, wide, value, onChange, placeholder, readOnly }
     <Col md={wide ? 8 : 4}>
       <Form.Group>
         <Form.Label>{label}{required ? " *" : ""}</Form.Label>
-        <Form.Control value={value} onChange={onChange} placeholder={placeholder} readOnly={readOnly} />
+        <Form.Control value={value ?? ""} onChange={onChange} placeholder={placeholder} readOnly={readOnly} />
       </Form.Group>
     </Col>
   );

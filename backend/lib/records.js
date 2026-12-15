@@ -26,6 +26,18 @@ export function ensureOps(db) {
     };
     changed = true;
   }
+  if (!db.sync.nbpdcl) {
+    db.sync.nbpdcl = {
+      enabled: false,
+      time: "19:00",
+      lastRunOn: "",
+      lastRunAt: null,
+      lastMessage: "",
+      lastError: "",
+      running: false,
+    };
+    changed = true;
+  }
   return changed;
 }
 
