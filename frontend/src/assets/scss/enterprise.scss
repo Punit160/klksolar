@@ -2000,6 +2000,27 @@ a.rms-live:hover {
   background: #fff;
 }
 
+.rms-password {
+  position: relative;
+}
+
+.rms-password .form-control {
+  padding-right: 4.5rem;
+}
+
+.rms-password-toggle {
+  position: absolute;
+  top: 50%;
+  right: 0.75rem;
+  transform: translateY(-50%);
+  border: 0;
+  background: transparent;
+  color: #1d4ed8;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 0;
+}
+
 .rms-login-card .form-control:focus {
   border-color: #93c5fd;
   box-shadow: 0 0 0 4px rgba(29, 78, 216, 0.16);

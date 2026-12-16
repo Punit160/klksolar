@@ -30,7 +30,7 @@ function PlantMap() {
             <Row className="g-3 rms-filters">
               <Col md="4">
                 <Form.Select value={district} onChange={(event) => setDistrict(event.target.value)}>
-                  <option value="">All districts</option>
+                  <option value="">All Districts</option>
                   {districts.map((item) => <option key={item}>{item}</option>)}
                 </Form.Select>
               </Col>

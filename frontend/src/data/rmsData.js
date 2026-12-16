@@ -15,6 +15,12 @@ export const ERROR_CODES = [
 
 export const MATERIAL_TYPES = ["pv_module", "microinverter", "dtu", "M2M SIM Card"];
 
+export function districtName(value) {
+  const text = String(value || "").trim();
+  if (!text) return "";
+  return text.toLowerCase().replace(/(^|[^a-z])([a-z])/g, (all, lead, letter) => `${lead}${letter.toUpperCase()}`);
+}
+
 export function consumerName(consumer) {
   const first = String(consumer?.first_name || "").trim();
   const middle = String(consumer?.middle_name || "").trim();

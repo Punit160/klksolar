@@ -150,9 +150,9 @@ export function interpret(data) {
   const explicit = text(body.error_code || body.ErrorCode || body.errorCode);
   const message = text(body.message);
   const numeric = status !== "" && !Number.isNaN(Number(status));
-  const failedStatus = status === "error" || status === "fail" || status === "failed" || (numeric && Number(status) !== 0);
+  const failedStatus = status === "error" || status === "fail" || status === "failed" || (numeric && Number(status) >= 2);
   const failedCode = Boolean(explicit && ERROR_TEXT[explicit]);
-  const ok = !failedStatus && !failedCode && (status === "" || status === "success" || status === "ok" || status === "0");
+  const ok = !failedStatus && !failedCode && (status === "" || status === "success" || status === "ok" || status === "0" || status === "1");
   const code = explicit || (failedStatus ? status : "");
   return {
     ok,
@@ -253,7 +253,7 @@ function deviceModeFrom(reading) {
   if (!reading.dtu) return "none";
   if (reading.dtu.status === "offline" || code === "DTU_NOT_CONNECT") return "offline";
   const inverters = reading.inverters || [];
-  if (inverters.length === 0) return "none";
+  if (inverters.length === 0) return "online";
   if (inverters.every((item) => item.status !== "online")) return "offline";
   if (inverters.some((item) => item.status !== "online")) return "partial";
   return "online";
@@ -348,32 +348,97 @@ function whToKwh(value) {
   return Math.round((number / 1000) * 1000) / 1000;
 }
 
+function clockTime(value) {
+  const match = String(value || "").match(/(\d{1,2}):(\d{2})/);
+  if (!match) return "";
+  return `${match[1].padStart(2, "0")}:${match[2]}`;
+}
+
+function powerSeries(date, points) {
+  const rows = [];
+  for (const point of points || []) {
+    const time = clockTime(point?.tm);
+    if (!time) continue;
+    rows.push({
+      timestamp: `${date}T${time}:00+05:30`,
+      power_w: Number(point.p) || 0,
+      energy_kwh: 0,
+    });
+  }
+  rows.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+  let total = 0;
+  let previous = null;
+  for (const row of rows) {
+    if (previous) {
+      const hours = (Date.parse(row.timestamp) - Date.parse(previous.timestamp)) / 3600000;
+      if (hours > 0 && hours <= 1) total += ((previous.power_w + row.power_w) / 2) * hours / 1000;
+    }
+    row.energy_kwh = Math.round(total * 1000) / 1000;
+    previous = row;
+  }
+  return rows;
+}
+
+function applyIntervalEnergy(series, date, rows) {
+  let total = 0;
+  const byTime = new Map();
+  for (const row of rows || []) {
+    const time = clockTime(String(row.tm || "").split("-")[0]);
+    if (!time) continue;
+    total += whToKwh(row.e);
+    byTime.set(time, Math.round(total * 1000) / 1000);
+  }
+  if (!byTime.size) return series;
+  if (!series.length) {
+    return [...byTime.entries()].map(([time, energy]) => ({
+      timestamp: `${date}T${time}:00+05:30`,
+      power_w: 0,
+      energy_kwh: energy,
+    }));
+  }
+  for (const point of series) {
+    const time = clockTime(String(point.timestamp || "").slice(11, 16));
+    if (byTime.has(time)) point.energy_kwh = byTime.get(time);
+  }
+  return series;
+}
+
 function payloadData(result) {
   return result?.data?.data;
+}
+
+function deviceRow(item, status) {
+  return {
+    serial_number: item.sn || "",
+    status,
+    model: item.model || "",
+    software: item.sv || "",
+    hardware: item.hv || "",
+    location: item.loc || "",
+    type: Number(item.type) || 0,
+    last_seen: null,
+  };
 }
 
 function mapDevices(list, offline) {
   const status = offline ? "offline" : "online";
   const inverters = [];
+  const meters = [];
+  const repeaters = [];
   let dtu = null;
-  const pushInverter = (item) => {
+  const visit = (item) => {
     const type = Number(item?.type);
-    if (type !== 3 && type !== 6) return;
-    inverters.push({
-      serial_number: item.sn || "",
-      status,
-      model: item.model || "",
-      last_seen: null,
-    });
+    const row = deviceRow(item, status);
+    if (type === 1 && !dtu) dtu = row;
+    else if (type === 2) repeaters.push(row);
+    else if (type === 5) meters.push(row);
+    else if (type === 3 || type === 6) inverters.push(row);
   };
   for (const item of list || []) {
-    if (Number(item.type) === 1 && !dtu) {
-      dtu = { serial_number: item.sn || "", status, model: item.model || "", last_seen: null };
-    }
-    pushInverter(item);
-    for (const sub of item.subsets || []) pushInverter(sub);
+    visit(item);
+    for (const sub of item.subsets || []) visit(sub);
   }
-  return { dtu, inverters };
+  return { dtu, inverters, meters, repeaters };
 }
 
 export function plantFromCloud(row) {
@@ -385,6 +450,7 @@ export function plantFromCloud(row) {
     gid: row.gid || "",
     tzName: row.tz_name || "",
     picPath: row.pic_path || "",
+    lastDataAt: row.last_at || null,
     plantStatus: Number(row.status) || 0,
     deviceMode: "pending",
     registration: {
@@ -432,6 +498,7 @@ export function mergeCloudPlant(existing, row) {
   existing.gid = fresh.gid;
   existing.tzName = fresh.tzName;
   existing.picPath = fresh.picPath;
+  existing.lastDataAt = fresh.lastDataAt || existing.lastDataAt || null;
   existing.plantStatus = fresh.plantStatus;
   existing.registration = fresh.registration;
   const latitude = existing.consumer?.latitude;
@@ -488,7 +555,7 @@ export async function listPlants(integration) {
   return rows;
 }
 
-export async function refreshCloudPlant(integration, plant, date, { curve = false, history = false } = {}) {
+export async function refreshCloudPlant(integration, plant, date, { curve = false, history = false, devices = false } = {}) {
   const sid = text(plant.sid);
   if (!sid) return { reading: failedReading(plant, "This plant has no S-Miles plant id."), history: [] };
   const today = todayKey();
@@ -514,7 +581,7 @@ export async function refreshCloudPlant(integration, plant, date, { curve = fals
 
   const devicesStale = !plant.devicesFetchedAt || Date.now() - Date.parse(plant.devicesFetchedAt) > 12 * 60 * 60 * 1000;
   let deviceResult = null;
-  if (curve || devicesStale) {
+  if (devices || (curve && devicesStale)) {
     try {
       const loaded = await postApi(integration, `/v2/plant/${encodeURIComponent(sid)}/devices`, {});
       if (loaded.ok) {
@@ -532,11 +599,10 @@ export async function refreshCloudPlant(integration, plant, date, { curve = fals
     try {
       const powerResult = await postApi(integration, `/v2/plant/${encodeURIComponent(sid)}/power_production_stats`, { date });
       const points = Array.isArray(payloadData(powerResult)) ? payloadData(powerResult) : [];
-      series = points.map((point) => ({
-        timestamp: `${date}T${point.tm}:00+05:30`,
-        power_w: Number(point.p) || 0,
-        energy_kwh: 0,
-      }));
+      series = powerSeries(date, points);
+      const energyDay = await postApi(integration, `/v2/plant/${encodeURIComponent(sid)}/production_by_day`, { date });
+      const intervals = Array.isArray(payloadData(energyDay)) ? payloadData(energyDay) : [];
+      series = applyIntervalEnergy(series, date, intervals);
     } catch (err) {
       if (err.offline) return { reading: failedReading(plant, err.message), history: [] };
     }
@@ -584,6 +650,8 @@ export async function refreshCloudPlant(integration, plant, date, { curve = fals
         ...item,
         status: offline ? "offline" : (item.status || "online"),
       })),
+      meters: plant.meters || [],
+      repeaters: plant.repeaters || [],
     };
 
   if (gpw?.last_at && mapped.dtu) mapped.dtu.last_seen = gpw.last_at;
@@ -593,6 +661,7 @@ export async function refreshCloudPlant(integration, plant, date, { curve = fals
     gpw?.unstable ? "DTU network is unstable." : "",
     gpw?.mi_warn ? "Device alarm." : "",
     gpw?.g_warn ? "Grid alarm." : "",
+    gpw && gpw.u_matched === false ? "Platform and device serial numbers do not match." : "",
   ].filter(Boolean);
   const reading = {
     consumer_id: plant.consumer.consumer_id,
@@ -610,6 +679,8 @@ export async function refreshCloudPlant(integration, plant, date, { curve = fals
     },
     dtu: mapped.dtu,
     inverters: mapped.inverters,
+    meters: mapped.meters || [],
+    repeaters: mapped.repeaters || [],
     series,
     source: "api",
     api: {
@@ -792,6 +863,8 @@ export function rememberDevices(plant, reading) {
   const next = {
     dtu: reading.dtu,
     inverters: reading.inverters,
+    meters: reading.meters || [],
+    repeaters: reading.repeaters || [],
     deviceMode: reading.deviceMode,
     error_code: reading.error_code || "",
     status: reading.status || "",
@@ -800,6 +873,8 @@ export function rememberDevices(plant, reading) {
   const prev = {
     dtu: plant.dtu || null,
     inverters: plant.inverters || [],
+    meters: plant.meters || [],
+    repeaters: plant.repeaters || [],
     deviceMode: plant.deviceMode || "",
     error_code: plant.registration?.error_code || "",
     status: plant.registration?.status || "",
@@ -808,6 +883,8 @@ export function rememberDevices(plant, reading) {
   if (JSON.stringify(prev) === JSON.stringify(next)) return false;
   plant.dtu = reading.dtu;
   plant.inverters = reading.inverters;
+  plant.meters = reading.meters || [];
+  plant.repeaters = reading.repeaters || [];
   plant.deviceMode = reading.deviceMode;
   plant.registration = {
     status: reading.status || plant.registration?.status || "",
@@ -815,4 +892,133 @@ export function rememberDevices(plant, reading) {
     error_code: reading.error_code || "",
   };
   return true;
+}
+
+function plantPath(sid, name) {
+  return `/v2/plant/${encodeURIComponent(text(sid))}/${name}`;
+}
+
+async function readWh(integration, path) {
+  const result = await postApi(integration, path, {});
+  if (!result.ok) return { ok: false, message: result.message || "No reading." };
+  const data = payloadData(result);
+  if (data && typeof data === "object") {
+    return {
+      ok: true,
+      importKwh: whToKwh(data.i_e),
+      exportKwh: whToKwh(data.o_e),
+    };
+  }
+  return { ok: true, kwh: whToKwh(data) };
+}
+
+export async function readPlantFlows(integration, plant) {
+  const sid = text(plant.sid);
+  if (!sid) throw new Error("This plant has no S-Miles plant id.");
+  const consumption = await readWh(integration, plantPath(sid, "consumption_today"));
+  const grid = await readWh(integration, plantPath(sid, "energy_today"));
+  const battery = await readWh(integration, plantPath(sid, "battery_today"));
+  const meter = await readWh(integration, plantPath(sid, "pv_meter_today"));
+  return { consumption, grid, battery, meter };
+}
+
+const SERIES_KINDS = {
+  "consumption-power": ["power_consumption_stats", "power"],
+  "grid-power": ["power_grid_stats", "grid"],
+  "battery-power": ["power_battery_stats", "battery"],
+  "pv-power": ["power_pv_meter_stats", "power"],
+  "production-energy": ["production_by_day", "energy"],
+  "consumption-energy": ["consumption_by_day", "energy"],
+  "grid-energy": ["energy_by_day", "pair"],
+  "battery-energy": ["battery_by_day", "pair"],
+  "pv-energy": ["pv_meter_by_day", "energy"],
+};
+
+export async function readPlantSeries(integration, plant, date, kind) {
+  const chosen = SERIES_KINDS[kind];
+  const sid = text(plant.sid);
+  if (!chosen || !sid) throw new Error("Choose a reading from the plant document.");
+  const result = await postApi(integration, plantPath(sid, chosen[0]), { date });
+  if (!result.ok) throw new Error(result.message || "The plant did not return this reading.");
+  const rows = Array.isArray(payloadData(result)) ? payloadData(result) : [];
+  const points = rows.map((row) => {
+    const time = clockTime(String(row.tm || "").split("-")[0]);
+    if (chosen[1] === "pair") {
+      return { time, importKwh: whToKwh(row.i_e), exportKwh: whToKwh(row.o_e) };
+    }
+    if (chosen[1] === "energy") return { time, kwh: whToKwh(row.e) };
+    return { time, watts: Number(row.p) || 0, soc: row.soc == null ? null : Number(row.soc) };
+  }).filter((row) => row.time);
+  return { kind, date, points };
+}
+
+export async function readMicroDay(integration, plant, sn, date) {
+  const sid = text(plant.sid);
+  const serial = text(sn);
+  if (!sid || !serial) throw new Error("Choose a microinverter.");
+  const result = await postApi(integration, `/v2/query/${encodeURIComponent(sid)}/${encodeURIComponent(serial)}/mi_data_day`, { date });
+  if (!result.ok) throw new Error(result.message || "The microinverter did not return a reading.");
+  const rows = Array.isArray(payloadData(result)) ? payloadData(result) : [];
+  return {
+    sn: serial,
+    date,
+    points: rows.map((row) => ({
+      time: clockTime(row.time),
+      power: Number(row.ac?.p) || 0,
+      voltage: Number(row.ac?.ua) || 0,
+      voltageB: Number(row.ac?.ub) || 0,
+      voltageC: Number(row.ac?.uc) || 0,
+      frequency: Number(row.ac?.freq) || 0,
+      temperature: Number(row.ac?.temp) || 0,
+      ports: (row.dc || []).map((port) => ({
+        port: port.port,
+        power: Number(port.p) || 0,
+        voltage: Number(port.u) || 0,
+        current: Number(port.i) || 0,
+        energyWh: Number(port.tp) || 0,
+      })),
+    })).filter((row) => row.time),
+  };
+}
+
+const COMMANDS = {
+  micro_on: { path: () => "/v2/devices/ctl/micro_on" },
+  micro_off: { path: () => "/v2/devices/ctl/micro_off" },
+  micro_restart: { path: () => "/v2/devices/ctl/micro_restart" },
+  power_active: { path: (sid) => plantPath(sid, "ctl/power_ctl_a") },
+  power_reactive: { path: (sid) => plantPath(sid, "ctl/power_ctl_r") },
+  power_factor: { path: (sid) => plantPath(sid, "ctl/power_ctl_f") },
+};
+
+const COMMAND_CODE = {
+  0: "Success",
+  1: "Failed",
+  2: "Executing",
+  3: "Timeout",
+};
+
+export async function sendPlantCommand(integration, sid, body) {
+  const command = COMMANDS[body.action];
+  if (!command) throw new Error("Choose a device command.");
+  const payload = {};
+  if (body.action.startsWith("micro_")) payload.sn = text(body.sn);
+  if (body.action === "power_active" || body.action === "power_reactive") payload.p_a = String(body.p_a);
+  if (body.action === "power_factor") payload.pf_a = String(body.pf_a);
+  const result = await postApi(integration, command.path(sid), payload);
+  if (!result.ok) throw new Error(result.message || "The device command was rejected.");
+  const tid = text(payloadData(result));
+  if (!tid) throw new Error("The device command did not return a result id.");
+  return { tid, message: result.message || "Command sent." };
+}
+
+export async function readCommandResult(integration, tid) {
+  const result = await postApi(integration, "/v2/result/query", { tid: text(tid) });
+  if (!result.ok) throw new Error(result.message || "The command result could not be read.");
+  const code = Number(payloadData(result)?.code);
+  return {
+    tid: text(tid),
+    code: Number.isFinite(code) ? code : null,
+    label: COMMAND_CODE[code] || "Waiting",
+    done: code === 0 || code === 1 || code === 3,
+  };
 }

@@ -144,7 +144,7 @@ async function writeSnapshot(db) {
         syncState: db.sync || { ...DEFAULT_SYNC },
       },
     });
-  }, { timeout: 60000 });
+  }, { maxWait: 20000, timeout: 120000 });
 }
 
 function enqueue() {
@@ -165,7 +165,7 @@ export function saveDb(db) {
   clearTimeout(timer);
   timer = setTimeout(() => {
     void enqueue();
-  }, 200);
+  }, 1000);
 }
 
 async function ensureSchema() {

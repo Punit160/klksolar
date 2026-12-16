@@ -9,11 +9,16 @@ import {
   readFleet,
   readMonthProduction,
   readPlantGeneration,
+  readPlantFlows,
+  readPlantSeries,
+  readMicroDay,
+  readCommandResult,
   refreshCloudPlant,
   rememberDevices,
+  sendPlantCommand,
   validateStation,
 } from "./lib/sunray.js";
-import { addLog, buildReport, eachDate, ensureOps, serialProblem, storeReading } from "./lib/records.js";
+import { addLog, buildReport, districtName, eachDate, ensureOps, serialProblem, storeReading } from "./lib/records.js";
 import { SLOT_TIMES, enteredKwh, manualEntries, manualFor, maskedPlant, presentReading } from "./lib/manual.js";
 import { nbpdclConfig, nbpdclPublic, nbpdclSend, nbpdclToken } from "./lib/nbpdcl.js";
 
@@ -178,7 +183,7 @@ function plantFromRecord(record, sid) {
   const source = record.consumer ? record : null;
   const latitude = coordinate(source ? source.consumer.latitude : (record.latitude ?? record.lat));
   const longitude = coordinate(source ? source.consumer.longitude : (record.longitude ?? record.lng ?? record.long));
-  const consumer = source ? { ...record.consumer, latitude, longitude } : {
+  const consumer = source ? { ...record.consumer, latitude, longitude, district_name: districtName(record.consumer.district_name) } : {
     consumer_id: record.consumer_id,
     uscno: record.uscno,
     first_name: record.first_name,
@@ -187,7 +192,7 @@ function plantFromRecord(record, sid) {
     mobile_primary: record.mobile || record.mobile_primary || "",
     address_line1: record.address || record.address_line1 || "",
     address_line2: record.address_line2 || "",
-    district_name: record.district || record.district_name || "",
+    district_name: districtName(record.district || record.district_name),
     block_name: record.block || record.block_name || "",
     panchayat_name: record.panchayat || record.panchayat_name || "",
     village_name: record.village || record.village_name || "",
@@ -352,6 +357,10 @@ function withLatestDb(mutator) {
   return db;
 }
 
+function rememberCloud(plant, patch) {
+  plant.cloud = { ...(plant.cloud || {}), ...patch, updatedAt: new Date().toISOString() };
+}
+
 function applyApiReading(plant, date, reading) {
   if (!reading) return;
   if (reading.api?.devicesFetchedAt) plant.devicesFetchedAt = reading.api.devicesFetchedAt;
@@ -379,12 +388,27 @@ function saveApiReading(sid, date, reading, logEntry) {
   });
 }
 
-async function refreshLivePlantsNow(db, { limit = 4, date = todayIST() } = {}) {
+const LIST_FRESH_MS = 6 * 60 * 60 * 1000;
+const READING_FRESH_MS = 3 * 60 * 60 * 1000;
+let plantReads = 0;
+
+function readingAge(plant, date) {
+  const fetched = Date.parse(plant.generation?.[date]?.fetchedAt || "");
+  return fetched ? Date.now() - fetched : Number.POSITIVE_INFINITY;
+}
+
+function stalePlants(plants, date) {
+  return plants
+    .filter((plant) => plant.hoymiles && readingAge(plant, date) > READING_FRESH_MS)
+    .sort((left, right) => readingAge(right, date) - readingAge(left, date));
+}
+
+async function refreshLivePlantsNow(db, { limit = 20, date = todayIST(), list = true } = {}) {
   const integration = ensureIntegration(db);
   if (!integrationLive(integration)) return { live: false, listed: 0, synced: 0, failed: 0 };
   const opened = loadDb();
-  const listFresh = opened.sync?.plantListAt && Date.now() - Date.parse(opened.sync.plantListAt) < 10 * 60 * 1000 && opened.plants.some((plant) => plant.hoymiles);
-  const rows = listFresh ? [] : await listPlants(integration);
+  const listFresh = opened.sync?.plantListAt && Date.now() - Date.parse(opened.sync.plantListAt) < LIST_FRESH_MS && opened.plants.some((plant) => plant.hoymiles);
+  const rows = !list || listFresh ? [] : await listPlants(integration);
   if (rows.length) {
     withLatestDb((latest) => {
       rows.forEach((row) => upsertCloudPlant(latest, row));
@@ -392,26 +416,69 @@ async function refreshLivePlantsNow(db, { limit = 4, date = todayIST() } = {}) {
     });
   }
   const saved = loadDb();
-  const stale = saved.plants.filter((plant) => {
-    if (!plant.hoymiles) return false;
-    const fetched = Date.parse(plant.generation?.[date]?.fetchedAt || "");
-    return !fetched || Date.now() - fetched > 15 * 60 * 1000;
-  });
+  const stale = stalePlants(saved.plants, date);
+  const batch = [];
+  const failures = [];
   let synced = 0;
   let failed = 0;
-  for (const plant of stale.slice(0, limit)) {
-    const outcome = await refreshCloudPlant(integration, plant, date, { curve: false, history: true });
-    saveApiReading(plant.sid, date, outcome.reading);
+  const yesterday = new Date(Date.parse(`${date}T12:00:00+05:30`) - 86400000).toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+  const wanted = stale.slice(0, limit);
+  let stopped = false;
+  for (const plant of wanted) {
+    if (plantReads > 0) {
+      stopped = true;
+      break;
+    }
+    const outcome = await refreshCloudPlant(integration, plant, date, { curve: false, history: false, devices: false });
+    batch.push({ sid: plant.sid, reading: outcome.reading, flows: null });
     if (outcome.reading.ok) synced += 1;
-    else failed += 1;
+    else {
+      failed += 1;
+      failures.push(outcome.reading.message);
+    }
   }
-  return { live: true, listed: rows.length, synced, failed, pending: Math.max(0, stale.length - limit) };
+  if (!stopped && wanted.length < limit) {
+    const extras = saved.plants.filter((plant) => plant.hoymiles && plant.generation?.[date]?.summary && (
+      plant.cloud?.flows?.date !== date || !plant.devicesFetchedAt || !plant.generation?.[yesterday]?.summary
+    )).slice(0, limit - batch.length);
+    for (const plant of extras) {
+      if (plantReads > 0) break;
+      let flows = null;
+      if (plant.cloud?.flows?.date !== date) {
+        try {
+          flows = await readPlantFlows(integration, plant);
+        } catch (err) {
+          flows = { error: err.message };
+        }
+      }
+      let reading = null;
+      if (!plant.devicesFetchedAt || !plant.generation?.[yesterday]?.summary) {
+        const outcome = await refreshCloudPlant(integration, plant, date, {
+          curve: false,
+          history: !plant.generation?.[yesterday]?.summary,
+          devices: !plant.devicesFetchedAt,
+        });
+        reading = outcome.reading;
+      }
+      batch.push({ sid: plant.sid, reading, flows });
+    }
+  }
+  if (batch.length) {
+    withLatestDb((latest) => {
+      for (const item of batch) {
+        const plant = latest.plants.find((row) => String(row.sid) === String(item.sid));
+        if (!plant) continue;
+        applyApiReading(plant, date, item.reading);
+        if (item.flows) rememberCloud(plant, { flows: { date, at: new Date().toISOString(), ...item.flows } });
+      }
+    });
+  }
+  return { live: true, listed: rows.length, synced, failed, failures, pending: Math.max(0, stale.length - batch.length) };
 }
 
 app.get("/api/plants", auth, (req, res) => {
   const live = integrationLive(ensureIntegration(req.db));
   res.json({ plants: visiblePlants(req.db), live });
-  if (live) refreshLivePlants(req.db, { limit: 0 }).catch(() => {});
 });
 
 function sendFailure(res, err) {
@@ -452,6 +519,7 @@ app.post("/api/plants", auth, allow("plants.write"), async (req, res) => {
     }
     const highest = req.db.plants.reduce((max, item) => Math.max(max, Number(item.sid) || 0), 100);
     const plant = { ...req.body, sid: String(highest + 1) };
+    if (plant.consumer) plant.consumer = { ...plant.consumer, district_name: districtName(plant.consumer.district_name) };
     const outcome = await postStation(req.db, plant);
     if (!outcome.posted) {
       plant.registration = {
@@ -484,6 +552,7 @@ app.put("/api/plants/:consumerId", auth, allow("plants.write"), async (req, res)
       generation: current.generation,
       server_consumer_id: current.server_consumer_id,
     };
+    if (plant.consumer) plant.consumer = { ...plant.consumer, district_name: districtName(plant.consumer.district_name) };
     const outcome = await postStation(req.db, plant, { updating: true });
     if (current.hoymiles) plant.registration = current.registration;
     else if (!outcome.posted) {
@@ -536,7 +605,6 @@ app.get("/api/generation", auth, async (req, res) => {
       });
     }
     res.json(fleet);
-    if (integrationLive(integration)) refreshLivePlants(req.db, { limit: 1, date }).catch(() => {});
   } catch (err) {
     sendFailure(res, err);
   }
@@ -628,8 +696,9 @@ app.get("/api/plants/:consumerId/generation", auth, async (req, res) => {
     }
     const integration = ensureIntegration(req.db);
     const stored = plant.generation?.[date];
-    if (stored?.summary) {
-      const age = Date.now() - Date.parse(stored.fetchedAt || 0);
+    const fresh = stored?.summary && Date.now() - Date.parse(stored.fetchedAt || 0) < 15 * 60 * 1000;
+    const hasCurve = Array.isArray(stored?.series) && stored.series.some((point) => Number(point.power_w) > 0 || Number(point.energy_kwh) > 0);
+    if (fresh && hasCurve) {
       res.json(presentReading({
         live: integrationLive(integration),
         date,
@@ -644,20 +713,190 @@ app.get("/api/plants/:consumerId/generation", auth, async (req, res) => {
         deviceMode: plant.deviceMode || "online",
         source: stored.source || "api",
       }, manualFor(req.db, plant.consumer.consumer_id, date), { role: req.user.role, date }));
-      if (!(age < 15 * 60 * 1000)) {
-        readPlantGeneration(integration, plant, date).then((reading) => {
-          saveApiReading(plant.sid, date, reading);
-        }).catch(() => {});
-      }
       return;
     }
-    const reading = await readPlantGeneration(integration, plant, date);
+    plantReads += 1;
+    let reading;
+    try {
+      reading = await readPlantGeneration(integration, plant, date);
+    } finally {
+      plantReads -= 1;
+    }
     saveApiReading(plant.sid, date, reading);
     res.json(presentReading({
       live: integrationLive(integration),
       date,
       ...reading,
     }, manualFor(req.db, plant.consumer.consumer_id, date), { role: req.user.role, date }));
+  } catch (err) {
+    sendFailure(res, err);
+  }
+});
+
+function findCloudPlant(db, consumerId) {
+  const plant = db.plants.find((item) => item.consumer.consumer_id === consumerId);
+  if (!plant) {
+    const error = new Error("Plant not found.");
+    error.status = 404;
+    throw error;
+  }
+  if (!integrationLive(ensureIntegration(db)) || !plant.sid) {
+    const error = new Error("The plant connection is off for this plant.");
+    error.status = 400;
+    throw error;
+  }
+  return plant;
+}
+
+async function withPlantRead(task) {
+  plantReads += 1;
+  try {
+    return await task();
+  } finally {
+    plantReads -= 1;
+  }
+}
+
+function cloudFresh(at) {
+  const time = Date.parse(at || "");
+  return Boolean(time) && Date.now() - time < 15 * 60 * 1000;
+}
+
+app.get("/api/plants/:consumerId/flows", auth, async (req, res) => {
+  try {
+    const plant = findCloudPlant(req.db, req.params.consumerId);
+    const savedFlows = plant.cloud?.flows;
+    if (savedFlows?.date === todayIST() && cloudFresh(savedFlows.at)) {
+      res.json(savedFlows);
+      return;
+    }
+    const flows = await withPlantRead(() => readPlantFlows(ensureIntegration(req.db), plant));
+    const date = todayIST();
+    withLatestDb((latest) => {
+      const current = latest.plants.find((item) => item.consumer.consumer_id === plant.consumer.consumer_id);
+      if (current) rememberCloud(current, { flows: { date, at: new Date().toISOString(), ...flows } });
+    });
+    res.json(flows);
+  } catch (err) {
+    sendFailure(res, err);
+  }
+});
+
+app.get("/api/plants/:consumerId/series", auth, async (req, res) => {
+  try {
+    const date = String(req.query.date || "").trim();
+    const kind = String(req.query.kind || "").trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      res.status(400).json({ message: "date is required as YYYY-MM-DD." });
+      return;
+    }
+    const plant = findCloudPlant(req.db, req.params.consumerId);
+    const savedSeries = plant.cloud?.series?.[`${date}:${kind}`];
+    if (savedSeries && cloudFresh(savedSeries.at) && Array.isArray(savedSeries.points) && savedSeries.points.length) {
+      res.json({ kind, date, points: savedSeries.points });
+      return;
+    }
+    const series = await withPlantRead(() => readPlantSeries(ensureIntegration(req.db), plant, date, kind));
+    withLatestDb((latest) => {
+      const current = latest.plants.find((item) => item.consumer.consumer_id === plant.consumer.consumer_id);
+      if (!current) return;
+      const stored = { ...(current.cloud?.series || {}), [`${date}:${kind}`]: { at: new Date().toISOString(), points: series.points } };
+      rememberCloud(current, { series: stored });
+    });
+    res.json(series);
+  } catch (err) {
+    sendFailure(res, err);
+  }
+});
+
+app.get("/api/plants/:consumerId/micro", auth, async (req, res) => {
+  try {
+    const date = String(req.query.date || "").trim();
+    const sn = String(req.query.sn || "").trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      res.status(400).json({ message: "date is required as YYYY-MM-DD." });
+      return;
+    }
+    const plant = findCloudPlant(req.db, req.params.consumerId);
+    const savedMicro = plant.cloud?.micro?.[`${date}:${sn}`];
+    if (savedMicro && cloudFresh(savedMicro.at) && Array.isArray(savedMicro.points) && savedMicro.points.length) {
+      res.json({ sn, date, points: savedMicro.points });
+      return;
+    }
+    const reading = await withPlantRead(() => readMicroDay(ensureIntegration(req.db), plant, sn, date));
+    withLatestDb((latest) => {
+      const current = latest.plants.find((item) => item.consumer.consumer_id === plant.consumer.consumer_id);
+      if (!current) return;
+      const stored = { ...(current.cloud?.micro || {}), [`${date}:${sn}`]: { at: new Date().toISOString(), points: reading.points } };
+      rememberCloud(current, { micro: stored });
+    });
+    res.json(reading);
+  } catch (err) {
+    sendFailure(res, err);
+  }
+});
+
+function commandProblem(body) {
+  const action = String(body?.action || "");
+  if (action === "micro_on" || action === "micro_off" || action === "micro_restart") {
+    if (!/^[A-Za-z0-9]{8,20}$/.test(String(body.sn || ""))) return "Choose a microinverter serial number.";
+    return "";
+  }
+  if (action === "power_active") {
+    const value = Number(body.p_a);
+    if (!Number.isInteger(value) || value < 2 || value > 100) return "Active power must be a whole number from 2 to 100.";
+    return "";
+  }
+  if (action === "power_reactive") {
+    const value = Number(body.p_a);
+    if (!Number.isInteger(value) || value < -50 || value > 50) return "Reactive power must be a whole number from -50 to 50.";
+    return "";
+  }
+  if (action === "power_factor") {
+    const value = Number(body.pf_a);
+    const allowed = (value >= -1 && value <= -0.8) || (value >= 0.8 && value <= 1);
+    if (!allowed) return "Power factor must be from -1.0 to -0.8, or from 0.8 to 1.0.";
+    return "";
+  }
+  return "Choose a device command.";
+}
+
+app.post("/api/plants/:consumerId/command", auth, allow("plants.write"), async (req, res) => {
+  try {
+    const problem = commandProblem(req.body);
+    if (problem) {
+      res.status(400).json({ message: problem });
+      return;
+    }
+    const plant = findCloudPlant(req.db, req.params.consumerId);
+    const sent = await withPlantRead(() => sendPlantCommand(ensureIntegration(req.db), plant.sid, req.body));
+    addLog(req.db, {
+      consumerId: plant.consumer.consumer_id,
+      apiName: `Device command ${req.body.action}`,
+      status: "success",
+      message: sent.message,
+      request: { action: req.body.action, sn: req.body.sn || "" },
+      response: { tid: sent.tid },
+    });
+    saveDb(req.db);
+    res.json(sent);
+  } catch (err) {
+    sendFailure(res, err);
+  }
+});
+
+app.get("/api/commands/:tid", auth, allow("plants.write"), async (req, res) => {
+  try {
+    if (!/^[A-Za-z0-9]{16,64}$/.test(req.params.tid)) {
+      res.status(400).json({ message: "The command id is not valid." });
+      return;
+    }
+    if (!integrationLive(ensureIntegration(req.db))) {
+      res.status(400).json({ message: "The plant connection is off." });
+      return;
+    }
+    const result = await withPlantRead(() => readCommandResult(ensureIntegration(req.db), req.params.tid));
+    res.json(result);
   } catch (err) {
     sendFailure(res, err);
   }
@@ -754,7 +993,7 @@ function meterRows(plants) {
       consumerName: consumerName(consumer),
       mobile: filled(consumer.mobile_primary),
       address: filled(consumer.address_line1),
-      district: filled(consumer.district_name),
+      district: districtName(filled(consumer.district_name)),
       state: filled(consumer.state),
       pincode: filled(consumer.pincode),
       latitude: consumer.latitude ?? "",
@@ -1156,13 +1395,13 @@ async function runSync() {
       });
       return { date, synced: 0, failed: 0, live: false };
     }
-    const outcome = await refreshLivePlants(db, { limit: 2, date });
+    const outcome = await refreshLivePlants(db, { limit: 20, date, list: false });
     const synced = outcome.synced || 0;
     const failed = outcome.failed || 0;
     withLatestDb((latest) => {
-      latest.sync.lastError = failed
-        ? `${failed} generation fetch${failed === 1 ? "" : "es"} failed.`
-        : (outcome.pending ? `${outcome.pending} plants still waiting for today's reading.` : "");
+      const failure = (outcome.failures || []).filter(Boolean)[0];
+      latest.sync.lastError = failed ? (failure || `${failed} generation fetch${failed === 1 ? "" : "es"} failed.`) : "";
+      latest.sync.note = outcome.pending ? `${outcome.pending} plants still waiting for today's reading.` : "";
       if (synced > 0) latest.sync.lastSuccessAt = new Date().toISOString();
     });
     return { date, synced, failed, pending: outcome.pending || 0, listed: outcome.listed || 0, live: true };
@@ -1612,10 +1851,20 @@ async function runScheduledNbpdcl() {
 
 function startSchedules() {
   setTimeout(() => {
-    refreshLivePlants(ensureDb(), { limit: 0 }).catch((err) => {
-      console.error("Plant list sync failed", err.message);
+    refreshLivePlants(ensureDb(), { limit: 20, list: false }).catch((err) => {
+      console.error("Generation sync failed", err.message);
     });
   }, 1000);
+  setTimeout(() => {
+    refreshLivePlants(ensureDb(), { limit: 0, list: true }).catch((err) => {
+      console.error("Plant list sync failed", err.message);
+    });
+  }, 30 * 60 * 1000);
+  setInterval(() => {
+    refreshLivePlants(ensureDb(), { limit: 0, list: true }).catch((err) => {
+      console.error("Plant list sync failed", err.message);
+    });
+  }, LIST_FRESH_MS);
 
   setInterval(() => {
     runScheduledNbpdcl().catch((err) => console.error("NBPDCL generation push failed", err.message));
@@ -1626,15 +1875,10 @@ function startSchedules() {
     if (!db.sync?.enabled || syncing) return;
     const live = integrationLive(ensureIntegration(db));
     const today = todayIST();
-    const stale = live && db.plants.some((plant) => {
-      if (!plant.hoymiles) return false;
-      const fetched = Date.parse(plant.generation?.[today]?.fetchedAt || "");
-      return !fetched || Date.now() - fetched > 15 * 60 * 1000;
-    });
-    const wait = stale ? 60 * 1000 : (Number(db.sync.intervalMinutes) || 30) * 60 * 1000;
+    const stale = live && db.plants.some((plant) => plant.hoymiles && readingAge(plant, today) > READING_FRESH_MS);
+    const wait = stale ? 5 * 1000 : (Number(db.sync.intervalMinutes) || 30) * 60 * 1000;
     const last = db.sync.lastRunAt ? Date.parse(db.sync.lastRunAt) : 0;
-    if (!stale && Date.now() - last < wait) return;
-    if (stale && Date.now() - last < 60 * 1000) return;
+    if (Date.now() - last < wait) return;
     runSync().catch((err) => {
       console.error("Generation sync failed", err.message);
     });

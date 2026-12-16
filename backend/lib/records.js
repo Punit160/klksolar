@@ -47,9 +47,15 @@ export function isMapped(plant) {
   return Boolean(plant.sid) && registration.status === "success" && registration.message === "success" && !registration.error_code;
 }
 
+export function districtName(value) {
+  const text = String(value || "").trim();
+  if (!text) return "";
+  return text.toLowerCase().replace(/(^|[^a-z])([a-z])/g, (all, lead, letter) => `${lead}${letter.toUpperCase()}`);
+}
+
 export function placeName(plant, level) {
   const consumer = plant.consumer || {};
-  if (level === "district") return consumer.district_name || "Not set";
+  if (level === "district") return districtName(consumer.district_name) || "Not set";
   if (level === "block") return consumer.block_name || consumer.divname || "Not set";
   if (level === "panchayat") return consumer.panchayat_name || consumer.subname || "Not set";
   if (level === "village") {
@@ -229,7 +235,7 @@ export function buildReport(plants, { type, from, to }) {
       .map((plant) => ({
         consumerId: plant.consumer.consumer_id,
         name: plantLabel(plant.consumer),
-        district: plant.consumer.district_name,
+        district: districtName(plant.consumer.district_name),
         capacity: plant.installation?.system_capacity_kw || 0,
         dtu: plant.dtu?.status || "not linked",
         inverter: (plant.inverters || []).some((item) => item.status === "online") ? "online" : "offline",

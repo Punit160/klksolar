@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 import { useAuth } from "./AuthContext";
-import { emptySummary } from "./rmsData";
+import { districtName, emptySummary } from "./rmsData";
 
 const RmsContext = createContext(null);
 
@@ -10,6 +10,17 @@ function todayISO() {
 }
 
 const EMPTY_FLEET = { date: todayISO(), source: "api", live: false, plants: [], trend: [] };
+
+function presentPlant(plant) {
+  const current = plant?.consumer?.district_name || "";
+  const name = districtName(current);
+  if (!plant?.consumer || name === current) return plant;
+  return { ...plant, consumer: { ...plant.consumer, district_name: name } };
+}
+
+function presentPlants(list) {
+  return (list || []).map(presentPlant);
+}
 
 export function RmsProvider({ children }) {
   const { user } = useAuth();
@@ -43,6 +54,8 @@ export function RmsProvider({ children }) {
     }
   }, []);
 
+  const loadCurve = useCallback((consumerId, date) => api(`/api/plants/${encodeURIComponent(consumerId)}/generation?date=${encodeURIComponent(date)}`), []);
+
   const setReportDate = useCallback((date) => {
     setReportDateState(date);
     return loadFleet(date);
@@ -64,7 +77,7 @@ export function RmsProvider({ children }) {
     api("/api/plants")
       .then(async (data) => {
         if (!active) return;
-        setPlants(data.plants || []);
+        setPlants(presentPlants(data.plants));
         const date = todayISO();
         setLive(Boolean(data.live));
         setReportDateState(date);
@@ -116,11 +129,12 @@ export function RmsProvider({ children }) {
         setPlants((list) => list.filter((item) => item.consumer.consumer_id !== plant.consumer.consumer_id));
         return null;
       }
+      const saved = presentPlant(data.plant);
       setPlants((list) => {
-        const index = list.findIndex((item) => item.consumer.consumer_id === data.plant.consumer.consumer_id);
-        if (index === -1) return [data.plant, ...list];
+        const index = list.findIndex((item) => item.consumer.consumer_id === saved.consumer.consumer_id);
+        if (index === -1) return [saved, ...list];
         const next = list.slice();
-        next[index] = data.plant;
+        next[index] = saved;
         return next;
       });
       loadFleet(reportDateRef.current).catch(() => {});
@@ -136,13 +150,11 @@ export function RmsProvider({ children }) {
     const importPlants = async (payload) => {
       const data = await api("/api/plants/import", { method: "POST", body: payload });
       const fresh = await api("/api/plants");
-      setPlants(fresh.plants || []);
+      setPlants(presentPlants(fresh.plants));
       setLive(Boolean(fresh.live));
       loadFleet(reportDateRef.current).catch(() => {});
       return data;
     };
-
-    const loadCurve = (consumerId, date) => api(`/api/plants/${encodeURIComponent(consumerId)}/generation?date=${encodeURIComponent(date)}`);
 
     const nextSid = () => {
       const highest = plants.reduce((max, item) => Math.max(max, Number(item.sid) || 0), 100);
@@ -166,7 +178,7 @@ export function RmsProvider({ children }) {
       loadCurve,
       nextSid,
     };
-  }, [plants, plantsReady, live, reportDate, setReportDate, fleet, fleetReady, fleetError, loadFleet]);
+  }, [plants, plantsReady, live, reportDate, setReportDate, fleet, fleetReady, fleetError, loadFleet, loadCurve]);
 
   return <RmsContext.Provider value={value}>{children}</RmsContext.Provider>;
 }

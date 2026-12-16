@@ -348,7 +348,7 @@ function Nbpdcl() {
                             <th>consumerName</th>
                             <th>mobile</th>
                             <th>address</th>
-                            <th>district</th>
+                            <th>District</th>
                             <th>state</th>
                             <th>pincode</th>
                             <th>latitude</th>

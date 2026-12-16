@@ -38,32 +38,97 @@ const DAY_MARKS = new Set([
   "18:30",
 ]);
 
+function slotLabel(minutes) {
+  return `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+}
+
 function daylightCurve(points) {
-  const byTime = new Map();
-  for (const point of points) {
-    const time = String(point.timestamp || "").slice(11, 16);
-    if (!/^\d{2}:\d{2}$/.test(time)) continue;
-    const minutes = Number(time.slice(0, 2)) * 60 + Number(time.slice(3, 5));
+  const bySlot = new Map();
+  for (const point of points || []) {
+    const match = String(point.timestamp || "").match(/T(\d{1,2}):(\d{2})/);
+    if (!match) continue;
+    const minutes = Number(match[1]) * 60 + Number(match[2]);
     if (minutes < 6 * 60 || minutes > 18 * 60 + 30) continue;
-    byTime.set(time, point);
-  }
-  let lastKnown = -1;
-  for (const time of byTime.keys()) {
-    const minutes = Number(time.slice(0, 2)) * 60 + Number(time.slice(3, 5));
-    if (minutes > lastKnown) lastKnown = minutes;
+    const snapped = Math.min(18 * 60 + 30, Math.max(6 * 60, Math.round(minutes / 15) * 15));
+    const key = slotLabel(snapped);
+    const power = Number(point.power_w) || 0;
+    const previous = bySlot.get(key);
+    if (!previous || power >= previous.power) bySlot.set(key, { power, energy: Number(point.energy_kwh) || 0 });
   }
   const slots = [];
   for (let minutes = 6 * 60; minutes <= 18 * 60 + 30; minutes += 15) {
-    const time = `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
-    const point = byTime.get(time);
-    const known = point || (lastKnown >= 0 && minutes < lastKnown ? { power_w: 0, energy_kwh: 0 } : null);
+    const time = slotLabel(minutes);
+    const point = bySlot.get(time);
     slots.push({
       label: DAY_MARKS.has(time) ? time : "",
-      power: known ? known.power_w : null,
-      energy: known ? known.energy_kwh : null,
+      power: point ? point.power : null,
+      energy: point ? point.energy : null,
     });
   }
+  let last = -1;
+  slots.forEach((slot, index) => {
+    if (slot.power != null) last = index;
+  });
+  let running = 0;
+  let previousPower = 0;
+  for (let index = 0; index <= last; index += 1) {
+    const slot = slots[index];
+    if (slot.power == null) {
+      slots[index] = { ...slot, power: 0, energy: Math.round(running * 1000) / 1000 };
+      continue;
+    }
+    running += ((previousPower + slot.power) / 2) * 0.25 / 1000;
+    if (slot.energy > running) running = slot.energy;
+    previousPower = slot.power;
+    slots[index] = { ...slot, energy: Math.round(running * 1000) / 1000 };
+  }
   return slots;
+}
+
+function slotSeries(points, pick, hold) {
+  const bySlot = new Map();
+  for (const point of points || []) {
+    const match = String(point.time || "").match(/(\d{1,2}):(\d{2})/);
+    if (!match) continue;
+    const minutes = Number(match[1]) * 60 + Number(match[2]);
+    if (minutes < 6 * 60 || minutes > 18 * 60 + 30) continue;
+    const snapped = Math.min(18 * 60 + 30, Math.max(6 * 60, Math.round(minutes / 15) * 15));
+    const value = Number(pick(point));
+    if (!Number.isFinite(value)) continue;
+    bySlot.set(slotLabel(snapped), value);
+  }
+  const slots = [];
+  let last = -1;
+  for (let minutes = 6 * 60; minutes <= 18 * 60 + 30; minutes += 15) {
+    const time = slotLabel(minutes);
+    const value = bySlot.has(time) ? bySlot.get(time) : null;
+    if (value != null) last = slots.length;
+    slots.push({ label: DAY_MARKS.has(time) ? time : "", value });
+  }
+  if (last < 0) return { slots: slots.map((slot) => ({ ...slot, value: 0 })), empty: true };
+  let carried = 0;
+  for (let index = 0; index <= last; index += 1) {
+    if (slots[index].value == null) slots[index] = { ...slots[index], value: hold ? carried : 0 };
+    else carried = slots[index].value;
+  }
+  return { slots, empty: false };
+}
+
+function inverterChoices(curve, stored, consumerId) {
+  const fromCurve = !curve?.consumer_id || curve.consumer_id === consumerId ? curve?.inverters || [] : [];
+  const bySerial = new Map();
+  for (const item of [...(stored?.inverters || []), ...fromCurve]) {
+    if (!item?.serial_number) continue;
+    bySerial.set(item.serial_number, { ...bySerial.get(item.serial_number), ...item });
+  }
+  return [...bySerial.values()];
+}
+
+function flowPoint(point) {
+  if (point.watts != null) return point.watts;
+  if (point.kwh != null) return point.kwh;
+  if (point.exportKwh != null || point.importKwh != null) return (Number(point.exportKwh) || 0) - (Number(point.importKwh) || 0);
+  return null;
 }
 
 function Fact({ label, value }) {
@@ -91,6 +156,18 @@ function PlantDetail() {
   const [monthError, setMonthError] = useState("");
   const [monthBusy, setMonthBusy] = useState(false);
   const [monthEntered, setMonthEntered] = useState(0);
+  const [flows, setFlows] = useState(null);
+  const [flowError, setFlowError] = useState("");
+  const [extraKind, setExtraKind] = useState("production-energy");
+  const [extraSeries, setExtraSeries] = useState(null);
+  const [extraError, setExtraError] = useState("");
+  const [microSn, setMicroSn] = useState("");
+  const [micro, setMicro] = useState(null);
+  const [microError, setMicroError] = useState("");
+  const [commandNote, setCommandNote] = useState("");
+  const [activePower, setActivePower] = useState("100");
+  const [reactivePower, setReactivePower] = useState("0");
+  const [powerFactor, setPowerFactor] = useState("1.0");
 
   useEffect(() => {
     setDate(reportDate);
@@ -153,6 +230,96 @@ function PlantDetail() {
     };
   }, [consumerId, date, loadCurve]);
 
+  useEffect(() => {
+    if (!consumerId) return undefined;
+    let active = true;
+    setFlows(null);
+    setFlowError("");
+    api(`/api/plants/${encodeURIComponent(consumerId)}/flows`)
+      .then((data) => {
+        if (active) setFlows(data);
+      })
+      .catch((err) => {
+        if (active) setFlowError(err.message);
+      });
+    return () => {
+      active = false;
+    };
+  }, [consumerId]);
+
+  useEffect(() => {
+    if (!consumerId || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return undefined;
+    let active = true;
+    setExtraError("");
+    api(`/api/plants/${encodeURIComponent(consumerId)}/series?date=${encodeURIComponent(date)}&kind=${encodeURIComponent(extraKind)}`)
+      .then((data) => {
+        if (active) setExtraSeries(data);
+      })
+      .catch((err) => {
+        if (active) setExtraError(err.message === "Failed to fetch" ? "The plant service did not respond." : err.message);
+      });
+    return () => {
+      active = false;
+    };
+  }, [consumerId, date, extraKind]);
+
+  useEffect(() => {
+    setMicroSn("");
+    setMicro(null);
+    setMicroError("");
+  }, [consumerId]);
+
+  useEffect(() => {
+    const list = inverterChoices(curve, stored, consumerId);
+    const first = list.find((item) => item.serial_number)?.serial_number || "";
+    if (!first) return;
+    setMicroSn((current) => (current && list.some((item) => item.serial_number === current) ? current : first));
+  }, [curve, stored, consumerId]);
+
+  useEffect(() => {
+    if (!consumerId || !microSn || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return undefined;
+    let active = true;
+    setMicroError("");
+    api(`/api/plants/${encodeURIComponent(consumerId)}/micro?sn=${encodeURIComponent(microSn)}&date=${encodeURIComponent(date)}`)
+      .then((data) => {
+        if (active) setMicro(data);
+      })
+      .catch((err) => {
+        if (active) setMicroError(err.message === "Failed to fetch" ? "The plant service did not respond." : err.message);
+      });
+    return () => {
+      active = false;
+    };
+  }, [consumerId, microSn, date]);
+
+  const sendCommand = async (action, extra = {}) => {
+    const labels = {
+      micro_on: "Start this microinverter",
+      micro_off: "Shut down this microinverter",
+      micro_restart: "Restart this microinverter",
+      power_active: `Set active power to ${extra.p_a}%`,
+      power_reactive: `Set reactive power to ${extra.p_a}%`,
+      power_factor: `Set the power factor to ${extra.pf_a}`,
+    };
+    if (!window.confirm(`${labels[action] || "Send this command"}?`)) return;
+    setCommandNote("Sending the command…");
+    try {
+      const sent = await api(`/api/plants/${encodeURIComponent(consumerId)}/command`, {
+        method: "POST",
+        body: { action, ...extra },
+      });
+      setCommandNote("Command sent. Waiting for the device.");
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        await new Promise((resolve) => window.setTimeout(resolve, 6000));
+        const result = await api(`/api/commands/${encodeURIComponent(sent.tid)}`);
+        setCommandNote(result.label || "Waiting");
+        if (result.done) return;
+      }
+    } catch (err) {
+      setCommandNote(err.message);
+    }
+  };
+
   const summary = curve?.date === date ? curve.summary : emptySummary();
   const series = curve?.date === date ? curve.series || [] : [];
   const detail = plant && curve?.date === date
@@ -160,6 +327,8 @@ function PlantDetail() {
       ...plant,
       dtu: curve.dtu,
       inverters: curve.inverters || [],
+      meters: curve.meters?.length ? curve.meters : plant.meters,
+      repeaters: curve.repeaters?.length ? curve.repeaters : plant.repeaters,
       deviceMode: curve.deviceMode || plant.deviceMode,
       registration: {
         status: curve.status || plant.registration?.status || "",
@@ -189,6 +358,11 @@ function PlantDetail() {
   }
 
   const shown = detail;
+  const flowValue = (row, digits = 3) => (row?.ok ? formatNumber(row.kwh, digits) : "—");
+  const pairValue = (row, key) => (row?.ok ? formatNumber(row[key], 3) : "—");
+  const flowCurve = slotSeries(extraSeries?.points, flowPoint, !String(extraKind).includes("power"));
+  const microCurve = slotSeries(micro?.points, (point) => point.power, false);
+  const latestMicro = micro?.points?.at(-1);
   const consumer = shown.consumer;
   const state = workingState(shown, date, summary);
   const daylight = daylightCurve(series);
@@ -359,6 +533,156 @@ function PlantDetail() {
             </Card>
           </Col>
 
+          <Col xs="12">
+            <Card>
+              <Card.Body>
+                <div className="rms-chart-head">
+                  <div>
+                    <h3 className="rms-chart-title">Energy flows</h3>
+                    <div className="rms-chart-sub">Consumption, grid, battery, and PV meter for today. A dash means this plant has no reading of that kind.</div>
+                  </div>
+                </div>
+                {flowError && <p className="text-danger">{flowError}</p>}
+                <div className="rms-metric-strip">
+                  <article><div className="rms-kicker">Consumption</div><strong>{flowValue(flows?.consumption)} kWh</strong></article>
+                  <article><div className="rms-kicker">Grid import</div><strong>{pairValue(flows?.grid, "importKwh")} kWh</strong></article>
+                  <article><div className="rms-kicker">Grid export</div><strong>{pairValue(flows?.grid, "exportKwh")} kWh</strong></article>
+                  <article><div className="rms-kicker">Battery charge</div><strong>{pairValue(flows?.battery, "importKwh")} kWh</strong></article>
+                  <article><div className="rms-kicker">Battery discharge</div><strong>{pairValue(flows?.battery, "exportKwh")} kWh</strong></article>
+                  <article><div className="rms-kicker">PV meter</div><strong>{flowValue(flows?.meter)} kWh</strong></article>
+                </div>
+                <div className="d-flex flex-wrap gap-2 align-items-end mt-3">
+                  <Form.Select value={extraKind} onChange={(event) => setExtraKind(event.target.value)} style={{ maxWidth: 320 }}>
+                    <option value="grid-power">Grid power</option>
+                    <option value="consumption-power">Consumption power</option>
+                    <option value="battery-power">Battery power</option>
+                    <option value="pv-power">PV meter power</option>
+                    <option value="production-energy">Production energy</option>
+                    <option value="consumption-energy">Consumption energy</option>
+                    <option value="grid-energy">Grid energy</option>
+                    <option value="battery-energy">Battery energy</option>
+                    <option value="pv-energy">PV meter energy</option>
+                  </Form.Select>
+                </div>
+                <p className="rms-chart-sub mt-2 mb-0">
+                  {extraSeries ? (flowCurve.empty ? "No points for this day." : "06:00–18:30") : "Reading this curve."}
+                  {extraKind === "grid-power" ? " Negative power is import from the grid. Positive power is export." : ""}
+                  {extraKind === "battery-power" ? " Negative power is charging. Positive power is discharging." : ""}
+                  {extraKind.endsWith("energy") && extraKind !== "production-energy" && extraKind !== "consumption-energy" && extraKind !== "pv-energy" ? " The line is export minus import." : ""}
+                </p>
+                {extraError && <p className="text-danger mt-3 mb-0">{extraError}</p>}
+                {extraSeries && !flowCurve.empty && (
+                  <div style={{ height: 280 }} className="mt-3">
+                    <TrendArea
+                      day
+                      labels={flowCurve.slots.map((slot) => slot.label)}
+                      values={flowCurve.slots.map((slot) => slot.value)}
+                      series={String(extraKind).includes("power") ? "Power (W)" : "Energy (kWh)"}
+                      unit={String(extraKind).includes("power") ? "W" : "kWh"}
+                      color="#1d4ed8"
+                    />
+                  </div>
+                )}
+              </Card.Body>
+            </Card>
+          </Col>
+
+          <Col xs="12">
+            <Card>
+              <Card.Body>
+                <h3 className="rms-chart-title mb-3">Microinverter</h3>
+                <div className="d-flex flex-wrap gap-2 align-items-end">
+                  <Form.Select value={microSn} onChange={(event) => setMicroSn(event.target.value)} style={{ maxWidth: 280 }}>
+                    <option value="">Choose a microinverter</option>
+                    {inverterChoices(curve, stored, consumerId).map((item) => (
+                      <option key={item.serial_number} value={item.serial_number}>{item.serial_number}{item.model ? ` · ${item.model}` : ""}</option>
+                    ))}
+                  </Form.Select>
+                </div>
+                <p className="rms-chart-sub mt-2 mb-0">
+                  {microSn ? (micro ? (microCurve.empty ? "No module points for this day." : "AC power, 06:00–18:30") : "Reading this module.") : "This plant has no microinverter serial yet."}
+                </p>
+                {microError && <p className="text-danger mt-3 mb-0">{microError}</p>}
+                {micro && !microCurve.empty && (
+                  <div style={{ height: 280 }} className="mt-3">
+                    <TrendArea
+                      day
+                      labels={microCurve.slots.map((slot) => slot.label)}
+                      values={microCurve.slots.map((slot) => slot.value)}
+                      series="AC power (W)"
+                      unit="W"
+                      color="#1d4ed8"
+                    />
+                  </div>
+                )}
+                {latestMicro && (
+                  <>
+                    <div className="rms-metric-strip mt-3">
+                      <article><div className="rms-kicker">AC power</div><strong>{formatNumber(latestMicro.power, 1)} W</strong></article>
+                      <article><div className="rms-kicker">Voltage</div><strong>{formatNumber(latestMicro.voltage, 1)} V</strong></article>
+                      <article><div className="rms-kicker">Frequency</div><strong>{formatNumber(latestMicro.frequency, 1)} Hz</strong></article>
+                      <article><div className="rms-kicker">Temperature</div><strong>{formatNumber(latestMicro.temperature, 1)} °C</strong></article>
+                      <article><div className="rms-kicker">Time</div><strong>{latestMicro.time}</strong></article>
+                    </div>
+                    <div className="table-responsive mt-3">
+                      <Table className="rms-table">
+                        <thead>
+                          <tr>
+                            <th>Port</th>
+                            <th className="rms-num">Power W</th>
+                            <th className="rms-num">Voltage V</th>
+                            <th className="rms-num">Current A</th>
+                            <th className="rms-num">Today Wh</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {latestMicro.ports.map((port) => (
+                            <tr key={port.port}>
+                              <td>{port.port}</td>
+                              <td className="rms-num">{formatNumber(port.power, 1)}</td>
+                              <td className="rms-num">{formatNumber(port.voltage, 1)}</td>
+                              <td className="rms-num">{formatNumber(port.current, 2)}</td>
+                              <td className="rms-num">{formatNumber(port.energyWh, 0)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </Table>
+                    </div>
+                  </>
+                )}
+                {can("plants.write") && (
+                  <div className="mt-4">
+                    <h3 className="rms-chart-title mb-2">Device commands</h3>
+                    <p className="rms-chart-sub">Start, shut down, or restart the selected microinverter. Power settings apply to the whole plant. Reactive power and power factor need a DTU-Pro.</p>
+                    <div className="d-flex flex-wrap gap-2 mb-3">
+                      <Button size="sm" variant="outline-primary" disabled={!microSn} onClick={() => sendCommand("micro_on", { sn: microSn })}>Start</Button>
+                      <Button size="sm" variant="outline-danger" disabled={!microSn} onClick={() => sendCommand("micro_off", { sn: microSn })}>Shut down</Button>
+                      <Button size="sm" variant="outline-primary" disabled={!microSn} onClick={() => sendCommand("micro_restart", { sn: microSn })}>Restart</Button>
+                    </div>
+                    <div className="d-flex flex-wrap gap-2 align-items-end">
+                      <Form.Group>
+                        <Form.Label>Active power %</Form.Label>
+                        <Form.Control type="number" min="2" max="100" value={activePower} onChange={(event) => setActivePower(event.target.value)} style={{ width: 120 }} />
+                      </Form.Group>
+                      <Button size="sm" onClick={() => sendCommand("power_active", { p_a: Number(activePower) })}>Apply</Button>
+                      <Form.Group>
+                        <Form.Label>Reactive %</Form.Label>
+                        <Form.Control type="number" min="-50" max="50" value={reactivePower} onChange={(event) => setReactivePower(event.target.value)} style={{ width: 120 }} />
+                      </Form.Group>
+                      <Button size="sm" variant="outline-primary" onClick={() => sendCommand("power_reactive", { p_a: Number(reactivePower) })}>Apply</Button>
+                      <Form.Group>
+                        <Form.Label>Power factor</Form.Label>
+                        <Form.Control value={powerFactor} onChange={(event) => setPowerFactor(event.target.value)} style={{ width: 120 }} />
+                      </Form.Group>
+                      <Button size="sm" variant="outline-primary" onClick={() => sendCommand("power_factor", { pf_a: powerFactor })}>Apply</Button>
+                    </div>
+                    {commandNote && <p className="mt-3 mb-0">{commandNote}</p>}
+                  </div>
+                )}
+              </Card.Body>
+            </Card>
+          </Col>
+
           <Col lg="5">
             <Card className="h-100">
               <Card.Body>
@@ -368,7 +692,9 @@ function PlantDetail() {
                   <thead>
                     <tr>
                       <th>Device</th>
+                      <th>Model</th>
                       <th>Serial</th>
+                      <th>Version</th>
                       <th>Status</th>
                       <th>Last seen</th>
                     </tr>
@@ -376,21 +702,45 @@ function PlantDetail() {
                   <tbody>
                     <tr>
                       <td>DTU</td>
+                      <td>{shown.dtu?.model || "—"}</td>
                       <td className="rms-mono">{shown.dtu?.serial_number || "—"}</td>
+                      <td>{[shown.dtu?.software, shown.dtu?.hardware].filter(Boolean).join(" / ") || "—"}</td>
                       <td><DeviceBadge status={shown.dtu?.status} /></td>
                       <td>{formatWhen(shown.dtu?.last_seen)}</td>
                     </tr>
                     {(shown.inverters || []).map((inverter) => (
                       <tr key={inverter.serial_number}>
-                        <td>Microinverter</td>
+                        <td>{inverter.type === 6 ? "Inverter" : "Microinverter"}</td>
+                        <td>{inverter.model || "—"}</td>
                         <td className="rms-mono">{inverter.serial_number}</td>
+                        <td>{[inverter.software, inverter.hardware].filter(Boolean).join(" / ") || "—"}</td>
                         <td><DeviceBadge status={inverter.status} /></td>
                         <td>{formatWhen(inverter.last_seen)}</td>
                       </tr>
                     ))}
+                    {(shown.meters || plant.meters || []).map((meter) => (
+                      <tr key={`meter-${meter.serial_number}-${meter.location}`}>
+                        <td>Meter{meter.location ? ` ${meter.location}` : ""}</td>
+                        <td>{meter.model || "—"}</td>
+                        <td className="rms-mono">{meter.serial_number}</td>
+                        <td>—</td>
+                        <td><DeviceBadge status={meter.status} /></td>
+                        <td>{formatWhen(meter.last_seen)}</td>
+                      </tr>
+                    ))}
+                    {(shown.repeaters || plant.repeaters || []).map((item) => (
+                      <tr key={`repeater-${item.serial_number}`}>
+                        <td>Repeater</td>
+                        <td>{item.model || "—"}</td>
+                        <td className="rms-mono">{item.serial_number}</td>
+                        <td>—</td>
+                        <td><DeviceBadge status={item.status} /></td>
+                        <td>{formatWhen(item.last_seen)}</td>
+                      </tr>
+                    ))}
                     {(shown.inverters || []).length === 0 && (
                       <tr>
-                        <td colSpan={4} className="text-light">No microinverter is linked.</td>
+                        <td colSpan={6} className="text-light">No microinverter is linked.</td>
                       </tr>
                     )}
                   </tbody>

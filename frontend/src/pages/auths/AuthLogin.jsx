@@ -16,6 +16,7 @@ function AuthLoginPage() {
   const navigate = useNavigate();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -80,15 +81,26 @@ function AuthLoginPage() {
               </Form.Group>
               <Form.Group className="mb-4">
                 <Form.Label htmlFor="password">Password</Form.Label>
-                <Form.Control
-                  type="password"
-                  id="password"
-                  value={password}
-                  onChange={(event) => setPassword(event.target.value)}
-                  placeholder="Enter password"
-                  autoComplete="current-password"
-                  required
-                />
+                <div className="rms-password">
+                  <Form.Control
+                    type={showPassword ? "text" : "password"}
+                    id="password"
+                    value={password}
+                    onChange={(event) => setPassword(event.target.value)}
+                    placeholder="Enter password"
+                    autoComplete="current-password"
+                    required
+                  />
+                  <button
+                    type="button"
+                    className="rms-password-toggle"
+                    onClick={() => setShowPassword((shown) => !shown)}
+                    aria-pressed={showPassword}
+                    aria-label={showPassword ? "Hide password" : "Show password"}
+                  >
+                    {showPassword ? "Hide" : "Show"}
+                  </button>
+                </div>
               </Form.Group>
               <Button type="submit" variant="primary" className="w-100" disabled={busy}>
                 {busy ? "Signing in" : "Sign in"}

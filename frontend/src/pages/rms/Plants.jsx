@@ -109,7 +109,7 @@ function Plants() {
               </Col>
               <Col md="3">
                 <Form.Select value={district} onChange={(event) => setDistrict(event.target.value)}>
-                  <option value="">All districts</option>
+                  <option value="">All Districts</option>
                   {districts.map((item) => <option key={item}>{item}</option>)}
                 </Form.Select>
               </Col>

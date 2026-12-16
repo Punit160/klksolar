@@ -4,7 +4,7 @@ import { Alert, Button, Card, Col, Form, Row } from "react-bootstrap";
 import Layout from "../../layout/default";
 import Block from "../../components/Block/Block";
 import { useRms } from "../../data/RmsContext";
-import { MATERIAL_TYPES } from "../../data/rmsData";
+import { MATERIAL_TYPES, districtName } from "../../data/rmsData";
 import { PageHead } from "./bits";
 
 const EMPTY_MATERIAL = { material_name: "", material_type: "microinverter", serial_number: "", quantity: 1 };
@@ -154,7 +154,7 @@ function PlantForm() {
         mobile_primary: text(form.mobile_primary),
         address_line1: text(form.address_line1),
         address_line2: text(form.address_line2),
-        district_name: text(form.district_name),
+        district_name: districtName(text(form.district_name)),
         block_name: text(form.block_name),
         panchayat_name: text(form.panchayat_name),
         village_name: text(form.village_name),

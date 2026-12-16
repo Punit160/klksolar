@@ -80,7 +80,7 @@ function Sync() {
                       <Form.Label>Interval (minutes)</Form.Label>
                       <Form.Control type="number" min="15" max="180" value={sync.intervalMinutes} onChange={(event) => setSync({ ...sync, intervalMinutes: event.target.value })} disabled={!can("plants.write")} />
                     </Form.Group>
-                    <p className="small text-light mb-3">Last run {formatWhen(sync.lastRunAt)}. Last success {formatWhen(sync.lastSuccessAt)}. {sync.lastError || "No sync error is stored."}</p>
+                    <p className="small text-light mb-3">Last run {formatWhen(sync.lastRunAt)}. Last success {formatWhen(sync.lastSuccessAt)}. {sync.note || ""} {sync.lastError || "No sync error is stored."}</p>
                     {can("plants.write") && (
                       <div className="d-flex gap-2">
                         <Button type="submit" variant="primary" disabled={busy}>Save schedule</Button>
