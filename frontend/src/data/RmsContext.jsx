@@ -31,28 +31,55 @@ export function RmsProvider({ children }) {
   const [fleet, setFleet] = useState(EMPTY_FLEET);
   const [fleetReady, setFleetReady] = useState(false);
   const [fleetError, setFleetError] = useState("");
+  const [clock, setClock] = useState({ refreshAt: null, intervalMinutes: 30, syncEnabled: true, syncRunning: false, catchingUp: false });
+  const [refreshToken, setRefreshToken] = useState(0);
   const requestRef = useRef(0);
   const reportDateRef = useRef(reportDate);
+  const clockRef = useRef(clock);
+  const refreshing = useRef(false);
+  const refreshedAt = useRef(0);
   reportDateRef.current = reportDate;
+  clockRef.current = clock;
 
-  const loadFleet = useCallback(async (date) => {
+  const applyClock = useCallback((data) => {
+    if (!data || data.refreshAt === undefined && data.syncEnabled === undefined) return;
+    setClock({
+      refreshAt: data.refreshAt || null,
+      intervalMinutes: Number(data.intervalMinutes) || 30,
+      syncEnabled: data.syncEnabled !== false,
+      syncRunning: Boolean(data.syncRunning),
+      catchingUp: Boolean(data.catchingUp),
+    });
+  }, []);
+
+  const loadFleet = useCallback(async (date, options = {}) => {
     const id = ++requestRef.current;
-    setFleetReady(false);
-    setFleetError("");
+    if (!options.quiet) {
+      setFleetReady(false);
+      setFleetError("");
+    }
     try {
       const data = await api(`/api/generation?date=${encodeURIComponent(date)}&trend=1`);
       if (requestRef.current !== id) return data;
       setFleet(data);
       setLive(Boolean(data.live));
       setReportDateState(data.date || date);
+      applyClock(data);
+      if (options.quiet) setRefreshToken((value) => value + 1);
       return data;
     } catch (err) {
-      if (requestRef.current === id) setFleetError(err.message);
+      if (requestRef.current === id) {
+        if (options.quiet) {
+          setClock((current) => ({ ...current, refreshAt: new Date(Date.now() + 30000).toISOString(), syncRunning: false }));
+        } else {
+          setFleetError(err.message);
+        }
+      }
       throw err;
     } finally {
       if (requestRef.current === id) setFleetReady(true);
     }
-  }, []);
+  }, [applyClock]);
 
   const loadCurve = useCallback((consumerId, date) => api(`/api/plants/${encodeURIComponent(consumerId)}/generation?date=${encodeURIComponent(date)}`), []);
 
@@ -69,6 +96,7 @@ export function RmsProvider({ children }) {
       setLive(false);
       setFleet(EMPTY_FLEET);
       setFleetError("");
+      setClock({ refreshAt: null, intervalMinutes: 30, syncEnabled: true, syncRunning: false, catchingUp: false });
       setReportDateState(todayISO());
       return;
     }
@@ -92,6 +120,45 @@ export function RmsProvider({ children }) {
     return () => {
       active = false;
     };
+  }, [user, loadFleet]);
+
+  useEffect(() => {
+    if (!user) return undefined;
+    const onSync = (event) => {
+      const sync = event.detail || {};
+      const minutes = Math.min(180, Math.max(15, Math.round(Number(sync.intervalMinutes) || 30)));
+      const enabled = sync.enabled !== false;
+      const waitMs = minutes * 60 * 1000;
+      const last = Date.parse(sync.lastRunAt || "") || Date.now();
+      let refreshAt = last + waitMs;
+      if (enabled && refreshAt <= Date.now()) refreshAt = Date.now() + waitMs;
+      setClock({
+        refreshAt: enabled ? new Date(refreshAt).toISOString() : null,
+        intervalMinutes: minutes,
+        syncEnabled: enabled,
+        syncRunning: Boolean(sync.running),
+        catchingUp: false,
+      });
+    };
+    window.addEventListener("klk-sync-interval", onSync);
+    return () => window.removeEventListener("klk-sync-interval", onSync);
+  }, [user]);
+
+  useEffect(() => {
+    if (!user) return undefined;
+    const id = window.setInterval(() => {
+      const current = clockRef.current;
+      if (!current.syncEnabled || refreshing.current) return;
+      const since = Date.now() - refreshedAt.current;
+      const due = current.refreshAt && Date.parse(current.refreshAt) <= Date.now();
+      if (!due || since < 15000) return;
+      refreshing.current = true;
+      loadFleet(reportDateRef.current, { quiet: true }).catch(() => {}).finally(() => {
+        refreshedAt.current = Date.now();
+        refreshing.current = false;
+      });
+    }, 1000);
+    return () => window.clearInterval(id);
   }, [user, loadFleet]);
 
   const value = useMemo(() => {
@@ -177,8 +244,14 @@ export function RmsProvider({ children }) {
       importPlants,
       loadCurve,
       nextSid,
+      refreshAt: clock.refreshAt,
+      intervalMinutes: clock.intervalMinutes,
+      syncEnabled: clock.syncEnabled,
+      syncRunning: clock.syncRunning,
+      catchingUp: clock.catchingUp,
+      refreshToken,
     };
-  }, [plants, plantsReady, live, reportDate, setReportDate, fleet, fleetReady, fleetError, loadFleet, loadCurve]);
+  }, [plants, plantsReady, live, reportDate, setReportDate, fleet, fleetReady, fleetError, loadFleet, loadCurve, clock, refreshToken]);
 
   return <RmsContext.Provider value={value}>{children}</RmsContext.Provider>;
 }

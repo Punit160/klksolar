@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import classNames from 'classnames';
 import { Dropdown, Offcanvas } from 'react-bootstrap';
 import SimpleBar from 'simplebar-react';
@@ -33,6 +33,37 @@ function QuickNavItem({className, ...props}) {
   return (
     <li className={compClass}>{props.children}</li>
   )
+}
+
+function formatRemain(ms) {
+  const total = Math.max(0, Math.ceil(ms / 1000));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  const pad = (value) => String(value).padStart(2, "0");
+  if (hours > 0) return `${hours}:${pad(minutes)}:${pad(seconds)}`;
+  return `${minutes}:${pad(seconds)}`;
+}
+
+function RefreshTimer() {
+  const { refreshAt, intervalMinutes, syncEnabled, syncRunning } = useRms();
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+  const remaining = refreshAt ? Math.max(0, Date.parse(refreshAt) - now) : null;
+  const label = !syncEnabled ? "Refresh off" : syncRunning ? "Refreshing" : "Refresh in";
+  const time = !syncEnabled ? `${intervalMinutes} min` : remaining == null ? "—" : formatRemain(remaining);
+  const title = !syncEnabled
+    ? "Automatic readings are turned off."
+    : `Readings refresh every ${intervalMinutes} minutes, the interval set on Data sync.`;
+  return (
+    <div className="rms-sync-chip rms-refresh-chip" title={title}>
+      <span>{label}</span>
+      <strong>{time}</strong>
+    </div>
+  );
 }
 
 function Header() {
@@ -101,6 +132,9 @@ function Header() {
                 </nav>
                 <div className="nk-header-tools">
                     <QuickNav>
+                        <QuickNavItem>
+                            <RefreshTimer />
+                        </QuickNavItem>
                         <QuickNavItem className="d-none d-md-inline-flex">
                             <div className="rms-sync-chip">
                                 <span>{live ? "Live plants" : "Last reading"}</span>

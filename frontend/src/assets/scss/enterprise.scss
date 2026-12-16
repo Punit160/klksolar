@@ -2187,6 +2187,11 @@ a.rms-live:hover {
   letter-spacing: -0.01em;
 }
 
+.rms-refresh-chip strong {
+  font-variant-numeric: tabular-nums;
+  min-width: 3.4rem;
+}
+
 .rms-avatar {
   width: 36px;
   height: 36px;
@@ -3056,6 +3061,19 @@ a.rms-live:hover {
 }
 
 @media (max-width: 575.98px) {
+  .rms-refresh-chip {
+    padding: 0.15rem 0.45rem;
+  }
+
+  .rms-refresh-chip span {
+    letter-spacing: 0.06em;
+  }
+
+  .rms-refresh-chip strong {
+    min-width: 2.8rem;
+    font-size: 12px;
+  }
+
   .rms-state-cards,
   .rms-mini-row,
   .rms-fleet-stats,

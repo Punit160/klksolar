@@ -527,7 +527,7 @@ export function mergeCloudPlant(existing, row) {
 
 let listCache = { at: 0, key: "", rows: [] };
 
-export async function listPlants(integration) {
+export async function listPlants(integration, { pause } = {}) {
   const cacheId = `${text(integration.baseUrl)}|${integration.updatedAt || ""}|${text(integration.apiKey).slice(-4)}`;
   if (listCache.key === cacheId && Date.now() - listCache.at < 10 * 60 * 1000 && listCache.rows.length) {
     return listCache.rows;
@@ -535,6 +535,7 @@ export async function listPlants(integration) {
   const rows = [];
   let next = 0;
   for (let page = 0; page < 100; page += 1) {
+    if (pause) await pause();
     const result = await postApi(integration, `/v2/plant/list/${encodeURIComponent(next)}`, {});
     if (!result.ok) {
       const error = new Error(result.message || "Could not read the plant list.");

@@ -397,6 +397,21 @@ function readingAge(plant, date) {
   return fetched ? Date.now() - fetched : Number.POSITIVE_INFINITY;
 }
 
+function refreshTiming(db) {
+  const minutes = Math.min(180, Math.max(15, Math.round(Number(db.sync?.intervalMinutes) || 30)));
+  const enabled = db.sync?.enabled !== false;
+  const waitMs = minutes * 60 * 1000;
+  const last = Date.parse(db.sync?.lastRunAt || "") || Date.now();
+  let refreshAt = last + waitMs;
+  if (enabled && refreshAt <= Date.now()) refreshAt = Date.now() + waitMs;
+  return {
+    syncEnabled: enabled,
+    syncRunning: Boolean(db.sync?.running),
+    intervalMinutes: minutes,
+    refreshAt: enabled ? new Date(refreshAt).toISOString() : null,
+  };
+}
+
 function stalePlants(plants, date) {
   return plants
     .filter((plant) => plant.hoymiles && readingAge(plant, date) > READING_FRESH_MS)
@@ -408,7 +423,11 @@ async function refreshLivePlantsNow(db, { limit = 20, date = todayIST(), list = 
   if (!integrationLive(integration)) return { live: false, listed: 0, synced: 0, failed: 0 };
   const opened = loadDb();
   const listFresh = opened.sync?.plantListAt && Date.now() - Date.parse(opened.sync.plantListAt) < LIST_FRESH_MS && opened.plants.some((plant) => plant.hoymiles);
-  const rows = !list || listFresh ? [] : await listPlants(integration);
+  const rows = !list || listFresh ? [] : await listPlants(integration, {
+    pause: async () => {
+      while (plantReads > 0) await new Promise((resolve) => setTimeout(resolve, 250));
+    },
+  });
   if (rows.length) {
     withLatestDb((latest) => {
       rows.forEach((row) => upsertCloudPlant(latest, row));
@@ -604,6 +623,7 @@ app.get("/api/generation", auth, async (req, res) => {
         return entry ? { ...row, manual_energy_kwh: Number(entry.total_energy_kwh) || 0 } : row;
       });
     }
+    Object.assign(fleet, refreshTiming(req.db));
     res.json(fleet);
   } catch (err) {
     sendFailure(res, err);

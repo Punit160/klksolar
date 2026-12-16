@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { Button, Card, Col, Form, Row, Table } from "react-bootstrap";
 import Layout from "../../layout/default";
@@ -143,7 +143,7 @@ function Fact({ label, value }) {
 function PlantDetail() {
   const { consumerId } = useParams();
   const navigate = useNavigate();
-  const { plants, plantsReady, reportDate, removePlant, loadCurve, viewPlant } = useRms();
+  const { plants, plantsReady, reportDate, removePlant, loadCurve, viewPlant, refreshToken } = useRms();
   const { can } = useAuth();
   const stored = plants.find((item) => item.consumer.consumer_id === consumerId);
   const plant = stored ? viewPlant(stored) : null;
@@ -275,6 +275,33 @@ function PlantDetail() {
     if (!first) return;
     setMicroSn((current) => (current && list.some((item) => item.serial_number === current) ? current : first));
   }, [curve, stored, consumerId]);
+
+  const seenRefresh = useRef(refreshToken);
+  useEffect(() => {
+    if (seenRefresh.current === refreshToken) return undefined;
+    seenRefresh.current = refreshToken;
+    if (!consumerId) return undefined;
+    let active = true;
+    loadCurve(consumerId, date).then((data) => {
+      if (active) setCurve(data);
+    }).catch(() => {});
+    api(`/api/plants/${encodeURIComponent(consumerId)}/flows`).then((data) => {
+      if (active) setFlows(data);
+    }).catch(() => {});
+    if (/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      api(`/api/plants/${encodeURIComponent(consumerId)}/series?date=${encodeURIComponent(date)}&kind=${encodeURIComponent(extraKind)}`).then((data) => {
+        if (active) setExtraSeries(data);
+      }).catch(() => {});
+    }
+    if (microSn && /^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      api(`/api/plants/${encodeURIComponent(consumerId)}/micro?sn=${encodeURIComponent(microSn)}&date=${encodeURIComponent(date)}`).then((data) => {
+        if (active) setMicro(data);
+      }).catch(() => {});
+    }
+    return () => {
+      active = false;
+    };
+  }, [refreshToken, consumerId, date, extraKind, microSn, loadCurve]);
 
   useEffect(() => {
     if (!consumerId || !microSn || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return undefined;

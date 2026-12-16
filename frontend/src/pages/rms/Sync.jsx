@@ -37,6 +37,7 @@ function Sync() {
     try {
       const data = await api("/api/sync", { method: "PUT", body: { enabled: sync.enabled, intervalMinutes: Number(sync.intervalMinutes) } });
       setSync(data.sync);
+      window.dispatchEvent(new CustomEvent("klk-sync-interval", { detail: data.sync }));
       setMessage("Synchronization settings are saved.");
     } catch (err) {
       setError(err.message);
