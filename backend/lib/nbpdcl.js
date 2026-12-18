@@ -1,9 +1,17 @@
+import dns from "node:dns/promises";
+import https from "node:https";
+
 const DEFAULTS = {
   tokenUrl: "https://api.bsphcl.co.in/nbfgauth/realms/TPS/protocol/openid-connect/token",
   meterUrl: "https://api.bsphcl.co.in/nbrms/api/v1/solar/genMeterStock",
   monthlyUrl: "https://api.bsphcl.co.in/nbrms/api/v1/solar/monthlyBP",
   clientId: "sso_poc",
 };
+
+// The IPSec tunnel publishes two addresses for api.bsphcl.co.in. A resolver
+// that returns only the first one leaves Check sign-in stuck on a dead path.
+const TUNNEL_ADDRESSES = ["186.244.160.38", "118.95.188.38"];
+const CONNECT_MS = 12000;
 
 const TOKEN_SKEW_MS = 30_000;
 const BATCH = 50;
@@ -37,14 +45,102 @@ export function nbpdclPublic() {
   };
 }
 
-async function readBody(response) {
-  const text = await response.text();
+function parseBody(text) {
   if (!text) return null;
   try {
     return JSON.parse(text);
   } catch {
     return text.slice(0, 500);
   }
+}
+
+async function addressesFor(hostname) {
+  const found = [];
+  try {
+    found.push(...await dns.resolve4(hostname));
+  } catch {
+    // The tunnel can still be reached through the known addresses.
+  }
+  if (hostname === "api.bsphcl.co.in") found.push(...TUNNEL_ADDRESSES);
+  return [...new Set(found)];
+}
+
+function requestOnce(url, { method, headers, body }, address) {
+  const target = new URL(url);
+  const payload = body == null ? "" : String(body);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(value);
+    };
+    const req = https.request({
+      host: address,
+      servername: target.hostname,
+      port: Number(target.port) || 443,
+      method,
+      path: `${target.pathname}${target.search}`,
+      headers: {
+        ...headers,
+        Host: target.hostname,
+        "Content-Length": Buffer.byteLength(payload),
+      },
+    }, (res) => {
+      const chunks = [];
+      res.on("data", (chunk) => chunks.push(chunk));
+      res.on("end", () => finish(resolve, { status: res.statusCode || 0, text: Buffer.concat(chunks).toString("utf8") }));
+      res.on("error", (err) => finish(reject, err));
+    });
+    timer = setTimeout(() => {
+      req.destroy(new Error(`Connect Timeout Error (${address}:443, timeout: ${CONNECT_MS}ms)`));
+    }, CONNECT_MS);
+    req.on("error", (err) => finish(reject, err));
+    req.write(payload);
+    req.end();
+  });
+}
+
+function nbpdclRequest(url, options) {
+  return addressesFor(new URL(url).hostname).then((addresses) => new Promise((resolve, reject) => {
+    if (!addresses.length) {
+      const error = new Error("Could not reach NBPDCL. The host name did not resolve.");
+      error.status = 502;
+      reject(error);
+      return;
+    }
+    let pending = addresses.length;
+    let done = false;
+    let fallback = null;
+    const failures = [];
+    const finish = (result) => {
+      if (done) return;
+      done = true;
+      resolve(result);
+    };
+    const fail = (label, result) => {
+      if (done) return;
+      if (result) fallback = result;
+      failures.push(label);
+      pending -= 1;
+      if (pending > 0) return;
+      done = true;
+      if (fallback) resolve(fallback);
+      else {
+        const error = new Error(`Could not reach NBPDCL. ${failures.join("; ")}`);
+        error.status = 502;
+        reject(error);
+      }
+    };
+    addresses.forEach((address) => {
+      requestOnce(url, options, address).then((result) => {
+        if (result.status >= 200 && result.status < 300) finish(result);
+        else fail(`${address}: HTTP ${result.status}`, result);
+      }, (err) => fail(`${address}: ${err.message}`));
+    });
+  }));
 }
 
 function excerpt(body) {
@@ -69,20 +165,21 @@ export async function nbpdclToken({ force = false } = {}) {
   });
   let response;
   try {
-    response = await fetch(config.tokenUrl, {
+    response = await nbpdclRequest(config.tokenUrl, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body,
     });
   } catch (err) {
     cached = null;
-    const cause = err?.cause?.message || err?.cause?.code || "";
-    const error = new Error(cause ? `Could not reach NBPDCL. ${cause}` : "Could not reach NBPDCL.");
+    if (err.status) throw err;
+    const error = new Error(err.message || "Could not reach NBPDCL.");
     error.status = 502;
     throw error;
   }
-  const payload = await readBody(response);
-  if (!response.ok || !payload?.access_token) {
+  const payload = parseBody(response.text);
+  const httpOk = response.status >= 200 && response.status < 300;
+  if (!httpOk || !payload?.access_token) {
     cached = null;
     const error = new Error(excerpt(payload) || `NBPDCL sign-in failed (${response.status}).`);
     error.status = response.status || 502;
@@ -97,7 +194,7 @@ export async function nbpdclToken({ force = false } = {}) {
 async function postJson(url, rows, token) {
   let response;
   try {
-    response = await fetch(url, {
+    response = await nbpdclRequest(url, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -106,13 +203,13 @@ async function postJson(url, rows, token) {
       body: JSON.stringify(rows),
     });
   } catch (err) {
-    const cause = err?.cause?.message || err?.cause?.code || "";
-    const error = new Error(cause ? `Could not reach NBPDCL. ${cause}` : "Could not reach NBPDCL.");
+    if (err.status) throw err;
+    const error = new Error(err.message || "Could not reach NBPDCL.");
     error.status = 502;
     throw error;
   }
-  const payload = await readBody(response);
-  return { ok: response.ok, status: response.status, body: payload };
+  const payload = parseBody(response.text);
+  return { ok: response.status >= 200 && response.status < 300, status: response.status, body: payload };
 }
 
 export async function nbpdclPost(url, rows) {
